@@ -79,6 +79,10 @@ def review_response(uid: str, allowed: bool = True, message: str = "", patch: li
     return {"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": resp}
 
 
+def request_path(raw: str) -> str:
+    return raw.split("?", 1)[0]
+
+
 def handle(path: str, review: dict) -> dict:
     req = review.get("request") or {}
     uid = req.get("uid", "")
@@ -111,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):  # noqa: N802
-        if self.path == "/healthz":
+        if request_path(self.path) == "/healthz":
             self._send(200, b"ok\n", "text/plain")
         else:
             self._send(404, b"")
@@ -119,7 +123,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         try:
             review = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
-            self._send(200, json.dumps(handle(self.path, review)).encode())
+            # the API server calls e.g. /mutate?timeout=3s
+            self._send(200, json.dumps(handle(request_path(self.path), review)).encode())
         except Exception:  # noqa: BLE001 -- a 500 makes the API server apply failurePolicy: Ignore
             log.exception("admission request failed")
             self._send(500, b"")

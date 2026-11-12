@@ -126,6 +126,12 @@ class HandleTests(unittest.TestCase):
         self.assertFalse(resp["allowed"])
         self.assertEqual(resp["status"]["code"], 403)
 
+    def test_api_server_query_string_is_ignored(self):
+        # live bug on .4: the API server calls /mutate?timeout=3s and the job went through unqueued
+        self.assertEqual(app.request_path("/mutate?timeout=3s"), "/mutate")
+        resp = app.handle(app.request_path("/mutate?timeout=3s"), review("CREATE", pytorchjob()))["response"]
+        self.assertEqual(resp["patchType"], "JSONPatch")
+
     def test_other_kinds_pass_through(self):
         resp = app.handle("/mutate", review("CREATE", pytorchjob(), kind="Notebook"))["response"]
         self.assertEqual(resp, {"uid": "u1", "allowed": True})
