@@ -16,6 +16,8 @@ import datetime as dt
 import json
 import logging
 import os
+import signal
+import sys
 import time
 
 import fairshare as fs
@@ -319,6 +321,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--dry-run", action="store_true", help="plan and publish only: no heartbeat, no job changes")
     a = p.parse_args()
+    # PID 1 ignores SIGTERM by default: without this the pod keeps writing heartbeats for its 30 s grace period
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     cluster = KubeCluster(os.getenv("STATE_NAMESPACE", "fair-scheduler"),
                           os.getenv("STATE_CONFIGMAP", "fair-scheduler-state"))

@@ -11,7 +11,9 @@ import datetime as dt
 import json
 import logging
 import os
+import signal
 import ssl
+import sys
 import threading
 import time
 import urllib.request
@@ -134,6 +136,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))    # PID 1: exit promptly on pod deletion
     cert_dir = os.getenv("TLS_DIR", "/tls")
     tls = ReloadingTLSContext(f"{cert_dir}/tls.crt", f"{cert_dir}/tls.key")
     server = ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "8443"))), Handler)
