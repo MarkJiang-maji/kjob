@@ -113,7 +113,7 @@ spec:
           env:
             - {name: HOME, value: /tmp}
             - {name: PYTHONPATH, value: /tmp/kjob-lib}
-            - {name: KJOB_SOURCE, value: "https://github.com/MarkJiang-maji/kjob/archive/c96cc2a078e5946cecea50d69d49b22ed5cc4592.tar.gz"}
+            - {name: KJOB_SOURCE, value: "https://github.com/MarkJiang-maji/kjob/archive/e5a4493b77fe083b966f481af3c9d9a59da179e2.tar.gz"}
           command: [sh, -c]
           args:
             - >-
