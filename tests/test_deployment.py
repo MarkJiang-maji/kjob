@@ -549,7 +549,8 @@ class ResourceTests(unittest.TestCase):
 
 class KinfoTests(unittest.TestCase):
     def kinfo(self, snapshot):
-        t = mock.Mock(volumes=[], volume_mounts=[], skipped={}, poddefaults_known=True)
+        t = mock.Mock(volumes=[], volume_mounts=[], skipped={}, poddefaults_known=True, working_dir="/home/jovyan/work")
+        t.shared_paths.return_value = ["/home/jovyan"]
         out = io.StringIO()
         with mock.patch.object(core.NotebookTemplate, 'from_current_pod', return_value=t), \
                 mock.patch.object(core, 'quota', return_value=[]), \

@@ -177,7 +177,7 @@ def _add_job_opts(p: argparse.ArgumentParser) -> None:
     p.add_argument("--python", default=None, help="interpreter for the script (default: this Python for .py)")
     p.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="extra environment variable (repeatable)")
     p.add_argument("-D", "--chdir", default=None, help="working directory in the job (default: current directory)")
-    p.add_argument("-o", "--log-dir", default=str(Path.home() / "kjob-logs"), help="where the job's output is saved")
+    p.add_argument("-o", "--log-dir", default=str(core.data_home() / "kjob-logs"), help="where the job's output is saved")
     p.add_argument("--ttl", type=int, default=3600, help="delete a finished job after this many seconds if unmonitored")
     p.add_argument("--priority", choices=core.PRIORITIES, default="normal",
                    help="order among your own namespace's queued jobs when the cluster runs the fair-scheduler "
@@ -733,9 +733,11 @@ def cmd_acct(a) -> int:
             if end or (last and r["name"] in live):
                 t1 = _ts(end) if end else dt.datetime.now(dt.timezone.utc)
                 elapsed = max(int((t1 - _ts(run["start"])).total_seconds()), 0)
-        where = ",".join(r.get("gpu_types") or []) or r.get("node") or ("cpu" if not r.get("gpus") else "any")
+        ran_on = (run or {}).get("node")       # no type was asked for: show where it actually ran
+        where = ",".join(r.get("gpu_types") or []) or r.get("node") or \
+            ("cpu" if not r.get("gpus") else ran_on or "any")
         rows.append([r["name"], r["submitted"].replace("T", " ")[:16], r.get("gpus", 0), where, state,
-                     code if code is not None else "-", _dur(elapsed)])
+                     code if code is not None else "-", "<1s" if elapsed == 0 else _dur(elapsed)])
     _table(["NAME", "SUBMITTED(UTC)", "GPU", "GPU_TYPE/NODE", "STATE", "EXIT", "ELAPSED"], rows[-a.n:] if a.n else rows)
     return 0
 
@@ -850,6 +852,10 @@ def cmd_info(a) -> int:
     print(f"notebook  {t.pod_name}  (namespace {t.namespace}, node {t.node})")
     print(f"image     {t.image}")
     print(f"workdir   {t.working_dir}  (jobs start here unless -D is given)")
+    shared = t.shared_paths()
+    if not any(t.working_dir == s or t.working_dir.startswith(s.rstrip("/") + "/") for s in shared):
+        print(f"          ! not on a shared volume: jobs cannot start here. cd to {' or '.join(sorted(shared)) or 'a mounted volume'} "
+              "before ksub, or pass -D.")
     print("volumes inherited by jobs:")
     for v, m in zip(t.volumes, t.volume_mounts):
         kind = f"nfs {v.nfs.server}:{v.nfs.path}" if v.nfs else ("emptyDir" + (" (memory)" if v.empty_dir and v.empty_dir.medium == "Memory" else "")) if v.empty_dir else \
@@ -953,9 +959,9 @@ def auto_install_skills() -> None:
     except OSError:
         return
     if changed:
-        print("kjob: installed AI skills (kjob-install, kjob-jobs) in ~/.agents/skills, linked from ~/.claude/skills; "
-              "set KJOB_NO_SKILLS=1 to turn this off", file=sys.stderr)
         home, claude = Path.home() / SKILLS_HOME[2:], Path.home() / CLAUDE_SKILLS[2:]
+        print(f"kjob: installed AI skills (kjob-install, kjob-jobs) in {home}, linked from {claude}; "
+              "set KJOB_NO_SKILLS=1 to turn this off", file=sys.stderr)
         kept = [src.parent.name for src in sorted(SKILLS_DIR.glob("*/SKILL.md"))
                 if (claude / src.parent.name).exists() and not ((claude / src.parent.name).is_symlink()
                     and Path(os.readlink(claude / src.parent.name)) == home / src.parent.name)]
@@ -1010,7 +1016,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("logs", help="print or follow a job's output")
     p.add_argument("name")
     p.add_argument("-f", "--follow", action="store_true")
-    p.add_argument("-o", "--log-dir", default=str(Path.home() / "kjob-logs"))
+    p.add_argument("-o", "--log-dir", default=str(core.data_home() / "kjob-logs"))
     p.set_defaults(fn=cmd_logs)
     p = sub.add_parser("cancel", help="delete jobs (scancel)")
     p.add_argument("names", nargs="*")
@@ -1086,6 +1092,11 @@ def main(argv=None) -> int:
                    "  Jobs submitted before this keep running; check with kqueue / kwait NAME.\n"
                    "  Inside an AI tool's sandbox (e.g. Claude Code), network access to the API server may be blocked.\n")
     except OSError as e:
+        if isinstance(e, PermissionError) and str(e.filename or "").startswith(str(core.SA_DIR)):
+            import getpass
+            ap.exit(1, f"kjob: this login ({getpass.getuser()}) may not read the Notebook's service account ({e.filename}).\n"
+                       "  It is readable by the user the Notebook runs as and by the group 'users'. Either log in as that\n"
+                       f"  user, or have root in the Notebook run once:  usermod -aG users {getpass.getuser()}   and log in again.\n")
         where = f": {e.filename}" if e.filename else ""
         hint = "\n  Check that you can write there (logs go to ~/kjob-logs; use -o to choose another directory)." \
             if isinstance(e, PermissionError) else ""
