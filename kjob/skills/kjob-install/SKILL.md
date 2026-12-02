@@ -44,16 +44,19 @@ curl -fsSL https://raw.githubusercontent.com/MarkJiang-maji/kjob/main/install.sh
 
 ### Working over SSH
 
-An SSH login is a different environment from the Jupyter terminal of the same Notebook:
+On a current Notebook image an SSH login is the same user, group and home directory (`/home/jovyan`) as the desktop,
+so after the install above nothing else is needed, also after a Notebook restart.
 
-* Your home directory may be inside the container (e.g. `/home/rstudio`, `/root`), which jobs cannot see and a
-  restart erases. **Keep scripts and data under `/home/jovyan`** and `cd` there before `ksub`. kjob already puts its
-  logs (`/home/jovyan/kjob-logs`) and history there.
-* After a Notebook restart the container's start-up files are reset, so `ksub` may be "not found" again: run
-  `. /home/jovyan/.kjob/activate` (or use the full path). Nothing needs reinstalling.
-* `kjob: this login (...) may not read the Notebook's service account`: the SSH user is not the user the Notebook
-  runs as. Whoever has root in the Notebook runs `usermod -aG users <login>` once, then log in again. Report this to
-  the user if you cannot run it; do not try other ways around it.
+Always keep scripts and data under `/home/jovyan` (the workspace volume): jobs see only shared volumes, and `kinfo`
+warns when the current directory is not one.
+
+Older images log you in differently; kjob tells you which case you are in:
+
+| You see | Cause on an older image | Do |
+|---|---|---|
+| `ksub: command not found` after a Notebook restart | the home directory is inside the container (`/home/rstudio`, `/root`) and was reset | `. /home/jovyan/.kjob/activate`, or use the full path; nothing needs reinstalling |
+| `... is not on a shared volume` | you are working in that container home directory | `cd /home/jovyan/...` and keep files there |
+| `this login (...) may not read the Notebook's service account` | the SSH user is not in the group `users` | whoever has root in the Notebook runs `usermod -aG users <login>` once, then log in again. If you cannot, report it to the user; do not try other ways around it |
 
 ## 3. Verify
 

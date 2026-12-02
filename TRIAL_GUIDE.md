@@ -8,9 +8,8 @@
 ## 1. 安裝
 
 ```bash
-python3 -m pip install --user --upgrade https://github.com/MarkJiang-maji/kjob/archive/refs/heads/main.tar.gz
-export PATH="$HOME/.local/bin:$PATH"
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+curl -fsSL https://raw.githubusercontent.com/MarkJiang-maji/kjob/main/install.sh | sh
+. /home/jovyan/.kjob/activate
 ```
 
 更新到最新版：重新執行第一行。使用虛擬環境時拿掉 `--user`。

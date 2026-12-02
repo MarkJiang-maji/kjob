@@ -1,6 +1,6 @@
 """Pure scheduling policy for the fair-scheduler: no Kubernetes or Prometheus calls here.
 
-Two levels, as agreed in plans/pending/fair-share-scheduler.md:
+Two levels (see ../README.md):
   1. namespaces ordered by a Slurm-style fair-share factor F = 2^(-U/S), where U is the
      namespace's share of the decayed GPU usage and S its share of the cluster (equal for all);
   2. inside a namespace, jobs ordered by their own priority label, then by submit time.

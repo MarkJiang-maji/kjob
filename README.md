@@ -25,8 +25,8 @@ kinfo                              # 顯示工作會繼承的 image、磁碟、G
 ```
 
 同一行指令也是升級。裝在工作目錄的 `/home/jovyan/.kjob`，Notebook 重啟不會消失。
-用 SSH 的話：程式和資料請放在 `/home/jovyan` 底下再提交；重啟後若出現 `ksub: command not found`，
-再執行一次 `. /home/jovyan/.kjob/activate` 即可。細節見 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
+程式和資料請放在 `/home/jovyan` 底下再提交。比較舊的 Notebook image 用 SSH 登入時，重啟後若出現
+`ksub: command not found`，再執行一次 `. /home/jovyan/.kjob/activate` 即可。細節見 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
 AI 助手（Claude Code、Codex…）可以直接照 [kjob/skills/kjob-install/SKILL.md](kjob/skills/kjob-install/SKILL.md) 安裝。
 

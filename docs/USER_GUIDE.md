@@ -47,7 +47,8 @@ curl -fsSL https://raw.githubusercontent.com/MarkJiang-maji/kjob/main/install.sh
 在 Jupyter 的 Terminal 或 SSH 登入都用這一行，重跑就是升級。它裝在工作目錄的 `/home/jovyan/.kjob`
 （Notebook 重啟後還在），指令在 `/home/jovyan/.kjob/bin/`，用完整路徑在任何環境都能執行。
 
-**用 SSH 登入時要注意三件事：**
+**用 SSH 登入：** 新版的 Notebook image 登入後就是和桌面相同的帳號與家目錄（`/home/jovyan`），裝好就能用，重啟後也不用再做什麼。
+程式和資料一律放在 `/home/jovyan` 底下。比較舊的 image 才會遇到下面三種狀況，kjob 會直接告訴你是哪一種：
 
 | 狀況 | 原因 | 怎麼做 |
 |---|---|---|
