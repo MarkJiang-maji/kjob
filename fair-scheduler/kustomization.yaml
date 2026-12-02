@@ -1,0 +1,22 @@
+# fair-scheduler: apply on its own, never through apply.sh.
+#   kubectl apply -k cgu/fair-scheduler        # install / update
+#   kubectl delete -k cgu/fair-scheduler       # remove (release queued jobs first, see README)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - deploy/namespace-rbac.yaml
+  - deploy/scheduler-deployment.yaml
+  - deploy/webhook.yaml
+configMapGenerator:
+  - name: fair-scheduler-code
+    namespace: fair-scheduler
+    files:
+      - controller/scheduler.py
+      - controller/fairshare.py
+      - controller/usage.py
+  - name: fair-scheduler-webhook-code
+    namespace: fair-scheduler
+    files:
+      - webhook/server.py
+      - webhook/rules.py
+      - webhook/tls_reload.py

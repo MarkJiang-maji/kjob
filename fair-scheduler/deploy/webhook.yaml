@@ -1,0 +1,117 @@
+# Admission webhook. failurePolicy: Ignore everywhere: if it is down, slow, or its certificate is broken,
+# PyTorchJobs are admitted unchanged -- nobody is ever blocked from submitting.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: fair-scheduler-selfsigned, namespace: fair-scheduler}
+spec: {selfSigned: {}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: fair-scheduler-webhook, namespace: fair-scheduler}
+spec:
+  secretName: fair-scheduler-webhook-tls
+  duration: 8760h
+  renewBefore: 720h
+  dnsNames:
+    - fair-scheduler-webhook.fair-scheduler.svc
+    - fair-scheduler-webhook.fair-scheduler.svc.cluster.local
+  issuerRef: {name: fair-scheduler-selfsigned, kind: Issuer}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: fair-scheduler-webhook, namespace: fair-scheduler}
+spec:
+  selector: {app: fair-scheduler-webhook}
+  ports: [{port: 443, targetPort: 8443}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fair-scheduler-webhook, namespace: fair-scheduler}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: fair-scheduler-webhook}}
+  template:
+    metadata:
+      labels: {app: fair-scheduler-webhook}
+      annotations: {sidecar.istio.io/inject: "false"}
+    spec:
+      serviceAccountName: fair-scheduler-webhook
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector: {matchLabels: {app: fair-scheduler-webhook}}
+      containers:
+        - name: webhook
+          image: python:3.12-slim
+          command: ["python", "/app/server.py"]
+          env:
+            - {name: HEARTBEAT_MAX_AGE_SECONDS, value: "120"}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          ports: [{containerPort: 8443}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8443, scheme: HTTPS}
+            periodSeconds: 10
+          volumeMounts:
+            - {name: code, mountPath: /app, readOnly: true}
+            - {name: tls, mountPath: /tls, readOnly: true}
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          securityContext: {allowPrivilegeEscalation: false, runAsNonRoot: true, runAsUser: 65534}
+      volumes:
+        - {name: code, configMap: {name: fair-scheduler-webhook-code}}
+        - {name: tls, secret: {secretName: fair-scheduler-webhook-tls}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: fair-scheduler-webhook, namespace: fair-scheduler}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: fair-scheduler-webhook}}
+---
+# Only namespaces labelled fair-scheduler/enabled=true are queued (rolled out namespace by namespace).
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: fair-scheduler
+  annotations: {cert-manager.io/inject-ca-from: fair-scheduler/fair-scheduler-webhook}
+webhooks:
+  - name: queue.fair-scheduler.kubeflow.org
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 3
+    reinvocationPolicy: Never
+    namespaceSelector: {matchLabels: {fair-scheduler/enabled: "true"}}
+    rules:
+      - apiGroups: [kubeflow.org]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [pytorchjobs]
+        scope: Namespaced
+    clientConfig:
+      service: {name: fair-scheduler-webhook, namespace: fair-scheduler, path: /mutate, port: 443}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: fair-scheduler
+  annotations: {cert-manager.io/inject-ca-from: fair-scheduler/fair-scheduler-webhook}
+webhooks:
+  - name: release.fair-scheduler.kubeflow.org
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 3
+    namespaceSelector: {matchLabels: {fair-scheduler/enabled: "true"}}
+    rules:
+      - apiGroups: [kubeflow.org]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [pytorchjobs]
+        scope: Namespaced
+    clientConfig:
+      service: {name: fair-scheduler-webhook, namespace: fair-scheduler, path: /validate, port: 443}

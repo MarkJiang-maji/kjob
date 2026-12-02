@@ -1,0 +1,34 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fair-scheduler, namespace: fair-scheduler}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}          # never two schedulers releasing jobs at once
+  selector: {matchLabels: {app: fair-scheduler}}
+  template:
+    metadata:
+      labels: {app: fair-scheduler}
+      annotations: {sidecar.istio.io/inject: "false"}
+    spec:
+      serviceAccountName: fair-scheduler
+      containers:
+        - name: scheduler
+          image: python:3.12-slim
+          command: ["sh", "-c"]
+          args:
+            - |
+              pip install --quiet --no-cache-dir --target /tmp/lib --only-binary=:all: "kubernetes==32.0.1" &&
+              exec env PYTHONPATH=/tmp/lib:/app python /app/scheduler.py
+          env:
+            - {name: PROMETHEUS_URL, value: "http://kube-prom-stack-kube-prome-prometheus.prometheus.svc:9090"}
+            - {name: LOOP_SECONDS, value: "30"}
+            - {name: USAGE_REFRESH_SECONDS, value: "600"}
+            - {name: RUNNING_WEIGHT_HOURS, value: "24"}
+            - {name: GPU_WEIGHTS, value: "{}"}      # e.g. {"NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition": 2}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          volumeMounts: [{name: code, mountPath: /app, readOnly: true}]
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          securityContext: {allowPrivilegeEscalation: false, runAsNonRoot: true, runAsUser: 65534}
+      volumes: [{name: code, configMap: {name: fair-scheduler-code}}]

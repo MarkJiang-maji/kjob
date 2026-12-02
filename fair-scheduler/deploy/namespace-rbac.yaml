@@ -1,0 +1,69 @@
+# fair-scheduler: namespace, service accounts and the minimum permissions each part needs.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fair-scheduler
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: fair-scheduler, namespace: fair-scheduler}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: fair-scheduler-webhook, namespace: fair-scheduler}
+---
+# Scheduler: read the cluster, release/annotate PyTorchJobs, record bypass events.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: fair-scheduler}
+rules:
+  - apiGroups: [""]
+    resources: [nodes, pods, resourcequotas]
+    verbs: [get, list]
+  - apiGroups: [kubeflow.org]
+    resources: [pytorchjobs]
+    verbs: [get, list, patch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: fair-scheduler}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: fair-scheduler}
+subjects: [{kind: ServiceAccount, name: fair-scheduler, namespace: fair-scheduler}]
+---
+# State ConfigMap: the scheduler writes heartbeat/usage/queue; the webhook reads the heartbeat.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: fair-scheduler-state, namespace: fair-scheduler}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: fair-scheduler-state-writer, namespace: fair-scheduler}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [fair-scheduler-state]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: fair-scheduler-state-writer, namespace: fair-scheduler}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: fair-scheduler-state-writer}
+subjects: [{kind: ServiceAccount, name: fair-scheduler, namespace: fair-scheduler}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: fair-scheduler-state-reader, namespace: fair-scheduler}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [fair-scheduler-state]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: fair-scheduler-state-reader, namespace: fair-scheduler}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: fair-scheduler-state-reader}
+subjects: [{kind: ServiceAccount, name: fair-scheduler-webhook, namespace: fair-scheduler}]
