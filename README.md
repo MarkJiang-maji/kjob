@@ -11,13 +11,19 @@
   Pod log 是一般文字，`kubectl logs`、Kubeflow UI 都能直接看；tqdm 這類只用 `\r` 更新的進度條可能要到換行才出現，
   要即時原地更新請加 `--live-progress`（這時 Pod log 改用傳輸標記，只有 kjob 讀得好看；保存的日誌檔不受影響）。
 
-## 安裝（在 Notebook 的 Terminal）
+## 安裝（在 Notebook 裡：Jupyter 的 Terminal 或 SSH 登入都可以）
 
 ```bash
-python3 -m pip install --user --upgrade https://github.com/MarkJiang-maji/kjob/archive/refs/heads/main.tar.gz
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
-kinfo      # 顯示工作會繼承的 image、磁碟、GPU 配額
+curl -fsSL https://raw.githubusercontent.com/MarkJiang-maji/kjob/main/install.sh | sh
+. /home/jovyan/.kjob/activate      # 只有這個視窗需要；之後新開的登入會自動生效
+kinfo                              # 顯示工作會繼承的 image、磁碟、GPU 配額
 ```
+
+同一行指令也是升級。裝在工作目錄的 `/home/jovyan/.kjob`，Notebook 重啟不會消失。
+用 SSH 的話：程式和資料請放在 `/home/jovyan` 底下再提交；重啟後若出現 `ksub: command not found`，
+再執行一次 `. /home/jovyan/.kjob/activate` 即可。細節見 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
+
+AI 助手（Claude Code、Codex…）可以直接照 [kjob/skills/kjob-install/SKILL.md](kjob/skills/kjob-install/SKILL.md) 安裝。
 
 ## 範例
 

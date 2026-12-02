@@ -177,7 +177,7 @@ def _add_job_opts(p: argparse.ArgumentParser) -> None:
     p.add_argument("--python", default=None, help="interpreter for the script (default: this Python for .py)")
     p.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="extra environment variable (repeatable)")
     p.add_argument("-D", "--chdir", default=None, help="working directory in the job (default: current directory)")
-    p.add_argument("-o", "--log-dir", default=str(Path.home() / "kjob-logs"), help="where the job's output is saved")
+    p.add_argument("-o", "--log-dir", default=str(core.data_home() / "kjob-logs"), help="where the job's output is saved")
     p.add_argument("--ttl", type=int, default=3600, help="delete a finished job after this many seconds if unmonitored")
     p.add_argument("--priority", choices=core.PRIORITIES, default="normal",
                    help="order among your own namespace's queued jobs when the cluster runs the fair-scheduler "
@@ -1010,7 +1010,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("logs", help="print or follow a job's output")
     p.add_argument("name")
     p.add_argument("-f", "--follow", action="store_true")
-    p.add_argument("-o", "--log-dir", default=str(Path.home() / "kjob-logs"))
+    p.add_argument("-o", "--log-dir", default=str(core.data_home() / "kjob-logs"))
     p.set_defaults(fn=cmd_logs)
     p = sub.add_parser("cancel", help="delete jobs (scancel)")
     p.add_argument("names", nargs="*")
@@ -1086,6 +1086,11 @@ def main(argv=None) -> int:
                    "  Jobs submitted before this keep running; check with kqueue / kwait NAME.\n"
                    "  Inside an AI tool's sandbox (e.g. Claude Code), network access to the API server may be blocked.\n")
     except OSError as e:
+        if isinstance(e, PermissionError) and str(e.filename or "").startswith(str(core.SA_DIR)):
+            import getpass
+            ap.exit(1, f"kjob: this login ({getpass.getuser()}) may not read the Notebook's service account ({e.filename}).\n"
+                       "  It is readable by the user the Notebook runs as and by the group 'users'. Either log in as that\n"
+                       f"  user, or have root in the Notebook run once:  usermod -aG users {getpass.getuser()}   and log in again.\n")
         where = f": {e.filename}" if e.filename else ""
         hint = "\n  Check that you can write there (logs go to ~/kjob-logs; use -o to choose another directory)." \
             if isinstance(e, PermissionError) else ""

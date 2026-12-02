@@ -94,15 +94,43 @@ def _matches(selector: dict, labels: dict) -> bool:
     return True
 
 
+SA_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+WORKSPACE = Path("/home/jovyan")        # where Kubeflow mounts the Notebook's workspace volume
+
+
 def _load_config() -> None:
+    # A session opened over SSH does not get the pod's environment, so the two variables the client looks for are
+    # missing although the service-account files are there. The API server always answers on this name.
+    if (SA_DIR / "token").exists() and not os.environ.get("KUBERNETES_SERVICE_HOST"):
+        os.environ["KUBERNETES_SERVICE_HOST"] = "kubernetes.default.svc"
+        os.environ.setdefault("KUBERNETES_SERVICE_PORT", "443")
     try:
         config.load_incluster_config()
     except config.ConfigException:
         config.load_kube_config()
 
 
+def _survives_restart(path: Path) -> bool:
+    """True when path is on a mounted volume, not on the container's own filesystem (which a restart resets)."""
+    try:
+        return os.stat(path).st_dev != os.stat("/").st_dev
+    except OSError:
+        return False
+
+
+def data_home() -> Path:
+    """Where kjob keeps logs and history. Normally the home directory; over SSH some images log you in with a home
+    directory inside the container, which jobs cannot see and a restart erases, so the workspace is used instead."""
+    if os.environ.get("KJOB_HOME"):
+        return Path(os.environ["KJOB_HOME"]).expanduser()
+    home = Path.home()
+    if not _survives_restart(home) and _survives_restart(WORKSPACE) and os.access(WORKSPACE, os.W_OK):
+        return WORKSPACE
+    return home
+
+
 def current_namespace() -> str:
-    f = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+    f = SA_DIR / "namespace"
     return f.read_text().strip() if f.exists() else os.environ.get("NB_NAMESPACE", "default")
 
 
@@ -374,7 +402,7 @@ class JobSpec:
     interpreter: str | None = None                       # default: this Python for .py, bash for .sh
     env: dict[str, str] = field(default_factory=dict)
     workdir: str | None = None
-    log_dir: str = str(Path.home() / "kjob-logs")
+    log_dir: str = str(data_home() / "kjob-logs")
     ttl_seconds: int = 3600                              # safety net if nobody monitors the job
     time_limit: int | None = None                        # seconds; the job is stopped after this (like --time)
     live_progress: bool = False                          # framed pod log: CR progress shows at once (see job_shell)
@@ -599,7 +627,8 @@ class KJob:
                         resolved.startswith(m.mount_path.rstrip("/") + "/")]
             closest = max(covering, key=lambda m: len(m.mount_path), default=None)
             if not closest or closest.mount_path not in shared:
-                raise ValueError(f"{resolved} is not on a shared volume; place scripts, working directory and logs on the Notebook workspace.")
+                raise ValueError(f"{resolved} is not on a shared volume, so the job cannot see it; place scripts, working "
+                                 f"directory and logs on the Notebook workspace ({', '.join(sorted(shared)) or 'none mounted'}).")
         log = str(Path(self.spec.log_dir).expanduser().resolve())
         covering = max((m for m in mounts if log == m.mount_path or
                         log.startswith(m.mount_path.rstrip("/") + "/")), key=lambda m: len(m.mount_path))
@@ -957,7 +986,7 @@ class KJob:
         return code
 
 
-HISTORY_FILE = Path.home() / ".kjob" / "history.jsonl"
+HISTORY_FILE = data_home() / ".kjob" / "history.jsonl"
 
 
 def record_history(job: "KJob") -> None:

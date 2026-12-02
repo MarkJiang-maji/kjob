@@ -40,6 +40,26 @@
 ## 安裝與更新
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/MarkJiang-maji/kjob/main/install.sh | sh
+. /home/jovyan/.kjob/activate
+```
+
+在 Jupyter 的 Terminal 或 SSH 登入都用這一行，重跑就是升級。它裝在工作目錄的 `/home/jovyan/.kjob`
+（Notebook 重啟後還在），指令在 `/home/jovyan/.kjob/bin/`，用完整路徑在任何環境都能執行。
+
+**用 SSH 登入時要注意三件事：**
+
+| 狀況 | 原因 | 怎麼做 |
+|---|---|---|
+| 程式放在登入後的目錄（例如 `/home/rstudio`、`/root`）不能提交 | 那是容器裡的目錄，工作看不到，重啟也會消失 | 放在 `/home/jovyan` 底下，`cd` 過去再 `ksub` |
+| Notebook 重啟後 `ksub: command not found` | 容器的登入設定被重置 | `. /home/jovyan/.kjob/activate`（不用重裝） |
+| `this login (...) may not read the Notebook's service account` | SSH 登入的帳號不是 Notebook 執行的帳號 | 在 Notebook 裡以 root 執行一次 `usermod -aG users <登入帳號>`，重新登入 |
+
+日誌（`/home/jovyan/kjob-logs`）和 `kacct` 的紀錄都放在工作目錄，從 Jupyter 或 SSH 看到的是同一份。
+
+也可以用 pip 安裝（只適合 Jupyter 的 Terminal）：
+
+```bash
 python3 -m pip install --user --upgrade https://github.com/MarkJiang-maji/kjob/archive/refs/heads/main.tar.gz
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -49,7 +69,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | 有 git，想用 git 安裝 | `python3 -m pip install --user --upgrade 'git+https://github.com/MarkJiang-maji/kjob.git@main'` |
 | 固定某個版本 | 把網址中的 `refs/heads/main` 換成 commit SHA：`.../archive/<sha>.tar.gz` |
 | 虛擬環境內 | 啟用環境後執行 `python -m pip install --upgrade ...`（不加 `--user`） |
-| 沒有網路，用管理員給的 wheel | `python3 -m pip install --user kjob-0.6.0-py3-none-any.whl` |
+| 沒有網路，用管理員給的 wheel | `python3 -m pip install --user kjob-0.6.1-py3-none-any.whl` |
 | 從原始碼開發 | `git clone ...; python3 -m pip install --user -e kjob` |
 | 移除 | `python3 -m pip uninstall kjob` |
 
