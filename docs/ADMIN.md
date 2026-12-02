@@ -27,7 +27,7 @@ Notebook 都用 `default-editor`；用 `default` 的 Notebook 沒有任何權限
 | `kshow` | `get pytorchjobs.kubeflow.org`、`list events` |
 | `klogs` | `get pods/log`、`get pytorchjobs.kubeflow.org` |
 | `kwait` | `get pytorchjobs.kubeflow.org`、`get pods/log`、`delete pytorchjobs.kubeflow.org` |
-| `kexec` | `create pods/exec` |
+| `kexec` | `get` 和 `create` `pods/exec`（Python client 用 GET 開啟 exec 連線，只有 `create` 會得到 403） |
 | `kcancel`、`kclean` | `list`、`delete pytorchjobs.kubeflow.org` |
 | `ksinfo`、`kqueue -A` | `get configmaps`（`kjob-system/kjob-cluster-status`，由第 2 節的服務開放） |
 
@@ -35,9 +35,13 @@ Notebook 都用 `default-editor`；用 `default` 的 Notebook 沒有任何權限
 
 ```bash
 NS=<namespace>; SA=system:serviceaccount:$NS:default-editor
-for r in "get pods" "list pods" "get pods/log" "create pods/exec" "list events" "list resourcequotas" \
+for r in "get pods" "list pods" "list events" "list resourcequotas" \
          "list poddefaults.kubeflow.org" "create pytorchjobs.kubeflow.org" "get pytorchjobs.kubeflow.org" \
          "list pytorchjobs.kubeflow.org" "delete pytorchjobs.kubeflow.org"; do
+  echo "$r: $(kubectl auth can-i $r -n $NS --as=$SA)"
+done
+# 子資源要用 --subresource：寫成 pods/exec 會被當成「名稱叫 exec 的 pod」，結果不準
+for r in "get pods --subresource=log" "get pods --subresource=exec" "create pods --subresource=exec"; do
   echo "$r: $(kubectl auth can-i $r -n $NS --as=$SA)"
 done
 echo "status ConfigMap: $(kubectl auth can-i get configmaps/kjob-cluster-status -n kjob-system --as=$SA)"
@@ -88,7 +92,7 @@ kubectl delete -f deploy/cluster-status.yaml           # 完整移除
 | 方式 | 做法 |
 |---|---|
 | GitHub（預設） | 使用者執行 README 的安裝指令，裝在自己的 `~/.local` |
-| wheel | `python3 -m pip wheel --no-deps -w dist .`，把 `dist/kjob-0.6.1-py3-none-any.whl` 給使用者，`pip install --user` 安裝 |
+| wheel | `python3 -m pip wheel --no-deps -w dist .`，把 `dist/kjob-0.6.2-py3-none-any.whl` 給使用者，`pip install --user` 安裝 |
 | 預裝在 Notebook image | `deploy/Dockerfile`：`docker build --build-arg BASE_IMAGE=<image> --build-arg NOTEBOOK_USER=<原本的 USER> -f deploy/Dockerfile dist/` |
 
 ## 5. 會建立的 Kubernetes 物件

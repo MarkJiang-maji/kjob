@@ -110,6 +110,18 @@ def _load_config() -> None:
         config.load_kube_config()
 
 
+def _job_identity(container_sc, pod_sc, uid: int, gid: int) -> dict:
+    """The user a job runs as. It is the Notebook's, when the Notebook names one. When it does not, the image
+    decides (root on some images), and a session opened as somebody else -- an SSH or desktop login -- would get
+    jobs running as root whose output that person cannot change. Then the job runs as whoever submitted it."""
+    identity = {k: getattr(container_sc, k, None) for k in ("run_as_user", "run_as_group", "run_as_non_root")}
+    identity = {k: v for k, v in identity.items() if v is not None}
+    if "run_as_user" not in identity and getattr(pod_sc, "run_as_user", None) is None and uid != 0:
+        identity["run_as_user"] = uid
+        identity.setdefault("run_as_group", gid)
+    return identity
+
+
 def _survives_restart(path: Path) -> bool:
     """True when path is on a mounted volume, not on the container's own filesystem (which a restart resets)."""
     try:
@@ -329,9 +341,7 @@ class NotebookTemplate:
         api = client.ApiClient()
         mounts = {m.name: m for m in main.volume_mounts or []}
         nfs = _nfs_mounts()
-        identity = {k: getattr(main.security_context, k, None)
-                    for k in ("run_as_user", "run_as_group", "run_as_non_root")}
-        identity = {k: v for k, v in identity.items() if v is not None}
+        identity = _job_identity(main.security_context, pod.spec.security_context, os.getuid(), os.getgid())
         t = cls(namespace=ns, pod_name=pod.metadata.name, node=pod.spec.node_name, image=main.image,
                 working_dir=os.getcwd(), security_context=pod.spec.security_context,
                 container_security_context=client.V1SecurityContext(**identity) if identity else None,
@@ -941,7 +951,7 @@ class KJob:
         if reason == "DeadlineExceeded":       # stopped at -t: not a success even if the script saved and exited 0
             report(f"kjob: {self.spec.name} stopped at the time limit (-t); the script exited with {code} after SIGTERM. "
                    f"Exit status 124")
-            return code if code not in (None, 0) else 124
+            return 124                         # always, like timeout(1): callers test for one value
         if reason == "Evicted":
             final = code if code not in (None, 0) else 1    # a script that saved and exited 0 still did not finish
             # kacct reads this after the job is deleted; the log alone looks like a time limit or kcancel

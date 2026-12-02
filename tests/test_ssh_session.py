@@ -79,3 +79,25 @@ class InstallerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JobIdentityTests(unittest.TestCase):
+    """Who a job runs as (report 2026-12-02: jobs from a root remote-desktop ran as root for a non-root user)."""
+    def sc(self, **kw):
+        return mock.Mock(**{"run_as_user": None, "run_as_group": None, "run_as_non_root": None, **kw})
+
+    def test_the_notebooks_own_user_is_kept(self):
+        self.assertEqual(core._job_identity(self.sc(run_as_user=1000, run_as_group=100), None, 0, 0),
+                         {"run_as_user": 1000, "run_as_group": 100})
+        self.assertEqual(core._job_identity(self.sc(run_as_user=1000), None, 2000, 2000), {"run_as_user": 1000})
+
+    def test_a_pod_level_user_is_left_to_the_pod(self):
+        self.assertEqual(core._job_identity(self.sc(), self.sc(run_as_user=1000), 2000, 2000), {})
+
+    def test_root_session_on_a_root_image_stays_as_it_was(self):
+        self.assertEqual(core._job_identity(self.sc(), self.sc(), 0, 0), {})
+        self.assertEqual(core._job_identity(None, None, 0, 0), {})
+
+    def test_another_login_on_a_root_image_submits_as_itself(self):
+        self.assertEqual(core._job_identity(self.sc(), self.sc(), 1000, 1000), {"run_as_user": 1000, "run_as_group": 1000})
+        self.assertEqual(core._job_identity(None, None, 1000, 1000), {"run_as_user": 1000, "run_as_group": 1000})
