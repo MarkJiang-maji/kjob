@@ -42,18 +42,26 @@ jobs:
           fi
       - name: Log in to Docker Hub
         run: echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
-      - name: Refuse to overwrite a published tag
+      - name: Never overwrite a published tag
+        id: published
         run: |
           if docker manifest inspect "${IMAGE}:${{ steps.tag.outputs.tag }}" >/dev/null 2>&1; then
-            echo "${IMAGE}:${{ steps.tag.outputs.tag }} already exists; bump the version instead of rebuilding it"; exit 1
+            if [ "${GITHUB_REF_TYPE}" = tag ]; then
+              echo "${IMAGE}:${{ steps.tag.outputs.tag }} already exists; bump the version instead of rebuilding it"; exit 1
+            fi
+            # The same commit was already built (e.g. on a build/* branch before it reached main): nothing to do.
+            echo "${IMAGE}:${{ steps.tag.outputs.tag }} already exists for this commit; skipping the build"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Build
+        if: steps.published.outputs.skip != 'true'
         run: |
           docker build --pull \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             -t "${IMAGE}:${{ steps.tag.outputs.tag }}" .
       - name: Smoke test (all three programs start from the image, without network)
+        if: steps.published.outputs.skip != 'true'
         run: |
           run() { docker run --rm --network none --read-only --tmpfs /tmp "${IMAGE}:${{ steps.tag.outputs.tag }}" "$@"; }
           run python -c "import kubernetes, kjob; print('kubernetes', kubernetes.__version__)"
@@ -62,6 +70,7 @@ jobs:
           run python -c "import sys; sys.path.insert(0, '/app/webhook'); import server, rules, tls_reload"
           test "$(run id -u)" = 65534
       - name: Push
+        if: steps.published.outputs.skip != 'true'
         run: |
           docker push "${IMAGE}:${{ steps.tag.outputs.tag }}"
           docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${{ steps.tag.outputs.tag }}"
