@@ -101,3 +101,26 @@ class JobIdentityTests(unittest.TestCase):
     def test_another_login_on_a_root_image_submits_as_itself(self):
         self.assertEqual(core._job_identity(self.sc(), self.sc(), 1000, 1000), {"run_as_user": 1000, "run_as_group": 1000})
         self.assertEqual(core._job_identity(None, None, 1000, 1000), {"run_as_user": 1000, "run_as_group": 1000})
+
+
+class CapturedOutputTests(unittest.TestCase):
+    def test_progress_lines_carry_the_time_when_not_on_a_terminal(self):
+        import io
+        err = io.StringIO()                                 # StringIO.isatty() is False: captured
+        with mock.patch("sys.stderr", err):
+            core.status("kjob: train running on n1")
+        self.assertRegex(err.getvalue(), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ kjob: train running on n1\n$")
+
+    def test_progress_lines_are_plain_on_a_terminal(self):
+        err = mock.Mock(isatty=lambda: True)
+        with mock.patch("sys.stderr", err), mock.patch("builtins.print") as p:
+            core.status("kjob: train running on n1")
+        self.assertEqual(p.call_args[0][0], "kjob: train running on n1")
+
+    def test_the_node_a_run_started_on_is_read_from_the_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "j.log"
+            log.write_text("[kjob 2026-01-01T00:00:00Z] start j on node hs5800-4 run abc123\nhi\n"
+                           "[kjob 2026-01-01T00:00:00Z] exit code 0 run abc123\n")
+            run = core.log_runs(str(log))[0]
+        self.assertEqual((run["node"], run["code"], run["id"]), ("hs5800-4", 0, "abc123"))

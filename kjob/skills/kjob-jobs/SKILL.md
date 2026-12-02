@@ -24,6 +24,10 @@ kjob runs a script as a PyTorchJob that copies the Notebook: same image, same wo
 * Do not run heavy training directly in the Notebook terminal; submit it.
 * Report the job name, GPU type and log path to the user after submitting.
 
+**Capturing output (agents, `ssh host command`):** the job's output is on stdout and kjob's progress lines
+(`... kjob: NAME queued / running / Succeeded`) are on stderr. Add `2>&1` so they stay in order; if your tool shows
+them separately, the timestamp at the start of each progress line tells you the real order.
+
 ## When a command fails: your tool's permission, or kjob?
 
 Before explaining any failure, decide which of these it is, and tell the user which one in plain words. Users

@@ -879,7 +879,7 @@ class KJob:
 
     def follow(self, out=sys.stdout, report=None) -> int:
         """Wait for the pod, stream its output, wait for the job to end; return the script's exit code."""
-        report = report or (lambda m: print(m, file=sys.stderr, flush=True))
+        report = report or status
         self.monitor_incomplete = False
         self.main_finished = False
         last_code = None
@@ -977,7 +977,7 @@ class KJob:
 
     def run(self, out=sys.stdout, cleanup: bool = True, report=None) -> int:
         """srun semantics: submit, stream output, wait, delete the job, return the exit code."""
-        report = report or (lambda m: print(m, file=sys.stderr, flush=True))
+        report = report or status
         self.submit()
         report(f"kjob: submitted {self.spec.name} (log: {self.spec.log_path()})")
         note = submit_note(getattr(self, "obj", None))
@@ -1037,6 +1037,16 @@ def read_events() -> list[dict]:
     return [r for r in _history_lines() if "event" in r]
 
 
+def status(message: str) -> None:
+    """A progress line for the person (stderr; the job's own output is on stdout). When it is captured rather than
+    shown on a terminal -- an AI tool, 'ssh host command' -- the two streams are often collected separately and
+    printed one after the other, so the line carries the time, like the [kjob ...] lines of the job itself."""
+    sys.stdout.flush()
+    if not sys.stderr.isatty():
+        message = f"{_dt.datetime.now(_dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} {message}"
+    print(message, file=sys.stderr, flush=True)
+
+
 def record_event(event: str, name: str, **details) -> None:
     rec = {"event": event, "name": name, "time": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
            **details}
@@ -1060,7 +1070,9 @@ def log_runs(path: str) -> list[dict]:
                     continue
                 rid = m.group(4)
                 if m.group(2) == "start":
-                    runs.append({"start": m.group(1), "end": None, "code": None, "stopped": False, "id": rid})
+                    node = re.search(r" on node (\S+)", line)
+                    runs.append({"start": m.group(1), "end": None, "code": None, "stopped": False, "id": rid,
+                                 "node": node and node.group(1)})
                     continue
                 # exit/stopping lines name their run (older logs do not: then it is the latest run)
                 run = next((r for r in reversed(runs) if r["id"] == rid), None) if rid else None

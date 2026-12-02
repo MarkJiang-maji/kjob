@@ -733,9 +733,11 @@ def cmd_acct(a) -> int:
             if end or (last and r["name"] in live):
                 t1 = _ts(end) if end else dt.datetime.now(dt.timezone.utc)
                 elapsed = max(int((t1 - _ts(run["start"])).total_seconds()), 0)
-        where = ",".join(r.get("gpu_types") or []) or r.get("node") or ("cpu" if not r.get("gpus") else "any")
+        ran_on = (run or {}).get("node")       # no type was asked for: show where it actually ran
+        where = ",".join(r.get("gpu_types") or []) or r.get("node") or \
+            ("cpu" if not r.get("gpus") else ran_on or "any")
         rows.append([r["name"], r["submitted"].replace("T", " ")[:16], r.get("gpus", 0), where, state,
-                     code if code is not None else "-", _dur(elapsed)])
+                     code if code is not None else "-", "<1s" if elapsed == 0 else _dur(elapsed)])
     _table(["NAME", "SUBMITTED(UTC)", "GPU", "GPU_TYPE/NODE", "STATE", "EXIT", "ELAPSED"], rows[-a.n:] if a.n else rows)
     return 0
 
@@ -957,9 +959,9 @@ def auto_install_skills() -> None:
     except OSError:
         return
     if changed:
-        print("kjob: installed AI skills (kjob-install, kjob-jobs) in ~/.agents/skills, linked from ~/.claude/skills; "
-              "set KJOB_NO_SKILLS=1 to turn this off", file=sys.stderr)
         home, claude = Path.home() / SKILLS_HOME[2:], Path.home() / CLAUDE_SKILLS[2:]
+        print(f"kjob: installed AI skills (kjob-install, kjob-jobs) in {home}, linked from {claude}; "
+              "set KJOB_NO_SKILLS=1 to turn this off", file=sys.stderr)
         kept = [src.parent.name for src in sorted(SKILLS_DIR.glob("*/SKILL.md"))
                 if (claude / src.parent.name).exists() and not ((claude / src.parent.name).is_symlink()
                     and Path(os.readlink(claude / src.parent.name)) == home / src.parent.name)]

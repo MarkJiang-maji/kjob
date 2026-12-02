@@ -69,7 +69,7 @@ export PATH="$HOME/.local/bin:$PATH"
 | 有 git，想用 git 安裝 | `python3 -m pip install --user --upgrade 'git+https://github.com/MarkJiang-maji/kjob.git@main'` |
 | 固定某個版本 | 把網址中的 `refs/heads/main` 換成 commit SHA：`.../archive/<sha>.tar.gz` |
 | 虛擬環境內 | 啟用環境後執行 `python -m pip install --upgrade ...`（不加 `--user`） |
-| 沒有網路，用管理員給的 wheel | `python3 -m pip install --user kjob-0.6.2-py3-none-any.whl` |
+| 沒有網路，用管理員給的 wheel | `python3 -m pip install --user kjob-0.6.3-py3-none-any.whl` |
 | 從原始碼開發 | `git clone ...; python3 -m pip install --user -e kjob` |
 | 移除 | `python3 -m pip uninstall kjob` |
 
