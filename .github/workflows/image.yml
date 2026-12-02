@@ -1,12 +1,12 @@
 name: Cluster image
 
 # Builds markjiang10/kjob-cluster, the one image behind the status service, the fair-scheduler and its webhook.
-#   push to main  -> tag sha-<7 hex>   (for trying a commit on a test namespace)
+#   push to main or a build/* branch -> tag sha-<7 hex>   (for trying a commit on a test namespace)
 #   push tag vX.Y.Z -> tag X.Y.Z       (a release; must equal the version in pyproject.toml, never overwritten)
 # Needs repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN.
 on:
   push:
-    branches: [main]
+    branches: [main, 'build/**']
     tags: ['v*']
 
 permissions:
