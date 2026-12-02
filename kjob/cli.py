@@ -850,6 +850,10 @@ def cmd_info(a) -> int:
     print(f"notebook  {t.pod_name}  (namespace {t.namespace}, node {t.node})")
     print(f"image     {t.image}")
     print(f"workdir   {t.working_dir}  (jobs start here unless -D is given)")
+    shared = t.shared_paths()
+    if not any(t.working_dir == s or t.working_dir.startswith(s.rstrip("/") + "/") for s in shared):
+        print(f"          ! not on a shared volume: jobs cannot start here. cd to {' or '.join(sorted(shared)) or 'a mounted volume'} "
+              "before ksub, or pass -D.")
     print("volumes inherited by jobs:")
     for v, m in zip(t.volumes, t.volume_mounts):
         kind = f"nfs {v.nfs.server}:{v.nfs.path}" if v.nfs else ("emptyDir" + (" (memory)" if v.empty_dir and v.empty_dir.medium == "Memory" else "")) if v.empty_dir else \

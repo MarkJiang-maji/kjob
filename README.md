@@ -11,6 +11,9 @@
   Pod log 是一般文字，`kubectl logs`、Kubeflow UI 都能直接看；tqdm 這類只用 `\r` 更新的進度條可能要到換行才出現，
   要即時原地更新請加 `--live-progress`（這時 Pod log 改用傳輸標記，只有 kjob 讀得好看；保存的日誌檔不受影響）。
 
+叢集有開排隊時，`ksub` 會顯示 `queued by the fair-scheduler`：這是正常的，代表工作在排隊，輪到且有 GPU 時自動開始；
+`kqueue` 看排第幾、`kshow 名稱` 看為什麼在等。時間限制 `-t` 只寫數字代表分鐘（`-t 10` 是 10 分鐘）。
+
 ## 安裝（在 Notebook 裡：Jupyter 的 Terminal 或 SSH 登入都可以）
 
 ```bash
@@ -28,6 +31,9 @@ AI 助手（Claude Code、Codex…）可以直接照 [kjob/skills/kjob-install/S
 ## 範例
 
 ```bash
+# 最簡單：直接跑一個指令，用 1 張 GPU，等它跑完並顯示輸出
+ksrun -G 1 nvidia-smi
+
 # 交到任何有空的 GPU，即時看輸出，結束自動刪除
 ksrun -J ft -c 4 --mem 24Gi train.py --epochs 10
 
@@ -35,7 +41,7 @@ ksrun -J ft -c 4 --mem 24Gi train.py --epochs 10
 ksub -J pretrain -g v100,rtxpro6000 -G 4 -c 16 --mem 64Gi --shm 16Gi -t 1-00:00:00 \
      torchrun --standalone --nproc_per_node=4 pretrain.py --epochs 30
 kqueue -w                 # 看自己的工作，每 5 秒更新
-kwait pretrain            # 等它結束，回傳結束代碼
+kwait pretrain            # 等它結束，回傳結束代碼（結束後工作會從 kqueue 消失，輸出留在 ~/kjob-logs）
 
 # 用自己的虛擬環境
 ksub -g v100 --python /home/jovyan/venv-cu128/bin/python train.py

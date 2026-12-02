@@ -87,8 +87,10 @@ done
 
 VERSION=$("$PY" -c "import sys; sys.path.insert(0, '$D/lib'); from importlib.metadata import version; print(version('kjob'))" 2>/dev/null || echo "?")
 say "kjob $VERSION installed. Commands: $D/bin (ksub, ksrun, kqueue, kshow, klogs, kcancel, ksinfo, kinfo ...)"
-say "this shell:   . $D/activate        new logins pick it up by themselves"
-[ "$W" = "$HOME" ] || say "after a Notebook restart on this image, run that line once again (or re-run this installer)"
+say "this shell:   . $D/activate"
+say "new logins pick it up by themselves (one line was added at the top of .bashrc and .profile in $HOME$([ "$W" = "$HOME" ] || echo " and $W"))"
+[ "$W" = "$HOME" ] || say "after a Notebook restart on this image, run '. $D/activate' once again (nothing needs reinstalling)"
+[ "$W" = "$HOME" ] || say "keep your scripts and data under $W: jobs cannot see $HOME"
 say "check:        $D/bin/kinfo"
 [ -r /var/run/secrets/kubernetes.io/serviceaccount/token ] ||
     say "warning: $(id -un) may not read the Notebook's service account; have root run 'usermod -aG users $(id -un)' and log in again"
