@@ -1,0 +1,7 @@
+*
+!pyproject.toml
+!kjob
+!fair-scheduler/controller
+!fair-scheduler/webhook
+**/__pycache__
+**/*.pyc

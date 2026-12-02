@@ -39,7 +39,7 @@ done
 ## 安裝與開啟
 
 ```bash
-kubectl apply -k cgu/fair-scheduler
+kubectl apply -k deploy                 # 在 repo 根目錄：狀態服務 + fair-scheduler（只裝排程器：kubectl apply -k fair-scheduler）
 kubectl -n fair-scheduler rollout status deploy/fair-scheduler deploy/fair-scheduler-webhook
 kubectl label ns <namespace> fair-scheduler/enabled=true        # 開啟一個 namespace
 kubectl label ns <namespace> fair-scheduler/enabled-             # 關閉
@@ -56,6 +56,9 @@ kubectl get events -A --field-selector reason=QueueBypassed       # 沒經過排
 
 `fair-scheduler-state` 的 `status` 有排隊清單、每個 namespace 的用量與 F、上一輪放行的 job。
 
+排程器和 webhook 跑 image `markjiang10/kjob-cluster:<版本>`（和 kjob 狀態服務同一個），程式在 image 的 `/app/scheduler`、`/app/webhook`。
+改程式要發新版 image 再改 Deployment 的 tag，不能直接改叢集上的檔案。
+
 ## 設定（`deploy/scheduler-deployment.yaml` 的 env）
 
 | 變數 | 預設 | 說明 |
@@ -69,10 +72,10 @@ kubectl get events -A --field-selector reason=QueueBypassed       # 沒經過排
 
 ## 移除
 
-先做上面「緊急」的兩步，再 `kubectl delete -k cgu/fair-scheduler`。
+先做上面「緊急」的兩步，再 `kubectl delete -k fair-scheduler`。
 
 ## 測試
 
 ```bash
-python3 -m unittest discover -s cgu/fair-scheduler/tests
+python3 -m unittest discover -s fair-scheduler/tests      # 或在 repo 根目錄跑 python -m pytest -q
 ```

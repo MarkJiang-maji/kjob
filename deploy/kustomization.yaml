@@ -1,0 +1,9 @@
+# Everything kjob runs inside the cluster, from one image and one version:
+#   kubectl apply -k deploy                      # status service + fair-scheduler
+#   kubectl apply -f deploy/cluster-status.yaml  # status service only (cluster without queueing)
+# The fair-scheduler only queues jobs in namespaces labelled fair-scheduler/enabled=true.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cluster-status.yaml
+  - ../fair-scheduler

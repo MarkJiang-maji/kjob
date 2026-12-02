@@ -45,24 +45,21 @@ spec:
                 labelSelector: {matchLabels: {app: fair-scheduler-webhook}}
       containers:
         - name: webhook
-          image: python:3.12-slim
-          command: ["python", "/app/server.py"]
+          image: markjiang10/kjob-cluster:0.7.0
+          command: ["python", "/app/webhook/server.py"]
           env:
             - {name: HEARTBEAT_MAX_AGE_SECONDS, value: "120"}
-            - {name: PYTHONUNBUFFERED, value: "1"}
           ports: [{containerPort: 8443}]
           readinessProbe:
             httpGet: {path: /healthz, port: 8443, scheme: HTTPS}
             periodSeconds: 10
           volumeMounts:
-            - {name: code, mountPath: /app, readOnly: true}
             - {name: tls, mountPath: /tls, readOnly: true}
           resources:
             requests: {cpu: 20m, memory: 64Mi}
             limits: {cpu: 200m, memory: 128Mi}
           securityContext: {allowPrivilegeEscalation: false, runAsNonRoot: true, runAsUser: 65534}
       volumes:
-        - {name: code, configMap: {name: fair-scheduler-webhook-code}}
         - {name: tls, secret: {secretName: fair-scheduler-webhook-tls}}
 ---
 apiVersion: policy/v1

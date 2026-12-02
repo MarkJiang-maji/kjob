@@ -53,21 +53,27 @@ Deployment 每 30 秒把摘要寫進 ConfigMap `kjob-system/kjob-cluster-status`
 沒有安裝時，提交工作不受影響，只是這兩個指令會提示無法使用。
 
 ```bash
-kubectl apply -f deploy/cluster-status.yaml
+kubectl apply -k deploy                               # 狀態服務 + fair-scheduler（排隊），一次裝好
+kubectl apply -f deploy/cluster-status.yaml           # 只裝狀態服務（不需要排隊的叢集）
 kubectl -n kjob-system logs deploy/kjob-status        # 看到 "published N GPU nodes, M workloads" 即可
-kubectl delete -f deploy/cluster-status.yaml           # 完整移除
+kubectl delete -f deploy/cluster-status.yaml           # 完整移除狀態服務
 ```
 
+狀態服務、fair-scheduler 和它的 webhook 都跑同一個 image `markjiang10/kjob-cluster:<版本>`，版本就是 kjob 的版本。
+image 只由 GitHub Actions 從已推上 GitHub 的 commit 建置（`.github/workflows/image.yml`）；啟動時不下載任何東西。
+fair-scheduler 的說明、緊急放行與移除步驟見 `fair-scheduler/README.md`；裝了之後，只有標了
+`fair-scheduler/enabled=true` 的 namespace 才會排隊。
+
 * 新增的物件：namespace `kjob-system`、ServiceAccount、只讀 nodes/pods 的 ClusterRole、只能寫該 ConfigMap 的 Role、
-  讓 `system:serviceaccounts` 讀該 ConfigMap 的 Role、該 ConfigMap 本身，以及一個 Deployment（`python:3.12-slim`，
+  讓 `system:serviceaccounts` 讀該 ConfigMap 的 Role、該 ConfigMap 本身，以及一個 Deployment（image `markjiang10/kjob-cluster`，
   requests 20m CPU / 96Mi，UID 65534、不可提權、drop ALL capabilities、RuntimeDefault seccomp）。不修改任何既有物件。
 * 摘要內容：每個 GPU 節點的型號、GPU/CPU/記憶體總量與已申請量、taint；每個 GPU 工作的 namespace、名稱、GPU 數、
   節點、狀態、等待原因。不含環境變數、指令、磁碟等內容。
 * 隱私：namespace 通常是學號／員工編號，所有 Notebook 都看得到。在 Deployment 的指令加上 `--hide-names`，
   就不公開工作／Notebook 名稱，排隊原因中引號內的名稱（例如其他人的 PVC 名稱）也會遮掉。
-* 安全：收集者可以讀全叢集的 Pod spec（含環境變數），所以 `KJOB_SOURCE` 固定在一個審過的 commit
-  （`archive/<sha>.tar.gz`），升級時刻意改 SHA；也可以改用預裝 kjob 的 image。該 commit 必須已推上 GitHub 且
-  不會消失：PR 若以 squash／rebase 合併，合併後要改成 main 上的新 SHA。依賴套件固定為 `kubernetes==32.0.1` wheel。
+* 安全：收集者可以讀全叢集的 Pod spec（含環境變數），所以它只跑發行版的 image：base image 以 digest 固定，
+  依賴固定為 `kubernetes==32.0.1`，程式來自打了版本 tag 的 commit，已發行的 tag 不會被覆寫。升級就是改三個
+  Deployment 的 image tag（`tests/test_cluster_image.py` 會檢查三者與 `pyproject.toml` 的版本一致）。
 * 管理員在主機上直接執行 `ksinfo`、`kqueue -A`（有 cluster 讀取權限的 kubeconfig）會讀即時資料，不經過這個服務。
 
 ## 3. GPU 型號與受限節點
@@ -88,7 +94,7 @@ kubectl delete -f deploy/cluster-status.yaml           # 完整移除
 | 方式 | 做法 |
 |---|---|
 | GitHub（預設） | 使用者執行 README 的安裝指令，裝在自己的 `~/.local` |
-| wheel | `python3 -m pip wheel --no-deps -w dist .`，把 `dist/kjob-0.6.0-py3-none-any.whl` 給使用者，`pip install --user` 安裝 |
+| wheel | `python3 -m pip wheel --no-deps -w dist .`，把 `dist/kjob-0.7.0-py3-none-any.whl` 給使用者，`pip install --user` 安裝 |
 | 預裝在 Notebook image | `deploy/Dockerfile`：`docker build --build-arg BASE_IMAGE=<image> --build-arg NOTEBOOK_USER=<原本的 USER> -f deploy/Dockerfile dist/` |
 
 ## 5. 會建立的 Kubernetes 物件
