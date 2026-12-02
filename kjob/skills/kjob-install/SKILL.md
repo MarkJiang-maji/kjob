@@ -77,7 +77,7 @@ ksinfo                    # cluster GPU types and free GPUs (needs the administr
 
 ## 4. AI skills
 
-The first kjob command (step 3) installs the `kjob-install` and `kjob-jobs` skills automatically into
+The installer (and, with a pip install, the first kjob command) puts the `kjob-install` and `kjob-jobs` skills into
 `~/.agents/skills` (Codex, OpenCode, Gemini CLI, Cursor and other Agent Skills tools) and links each one from
 `~/.claude/skills` (Claude Code reads only that), and updates them when kjob is upgraded (copies the user edited
 are kept).

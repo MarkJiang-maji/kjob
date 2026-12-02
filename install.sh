@@ -85,6 +85,11 @@ for home in "$HOME" "$W"; do
     done
 done
 
+# The instructions AI assistants read (Claude Code, Codex ...). kjob also refreshes them whenever a command runs;
+# doing it here means an assistant started right after the install already has them.
+"$D/bin/kacct" >/dev/null 2>&1 || true      # any command does it; this one needs no cluster access and keeps copies you edited
+SKILLS=; [ ! -d "$HOME/.agents/skills/kjob-install" ] || SKILLS=yes
+
 VERSION=$("$PY" -c "import sys; sys.path.insert(0, '$D/lib'); from importlib.metadata import version; print(version('kjob'))" 2>/dev/null || echo "?")
 say "kjob $VERSION installed. Commands: $D/bin (ksub, ksrun, kqueue, kshow, klogs, kcancel, ksinfo, kinfo ...)"
 say "this shell:   . $D/activate"
@@ -92,5 +97,6 @@ say "new logins pick it up by themselves (one line was added at the top of .bash
 [ "$W" = "$HOME" ] || say "after a Notebook restart on this image, run '. $D/activate' once again (nothing needs reinstalling)"
 [ "$W" = "$HOME" ] || say "keep your scripts and data under $W: jobs cannot see $HOME"
 say "check:        $D/bin/kinfo"
+[ -z "$SKILLS" ] || say "AI assistants: skills kjob-install and kjob-jobs are in $HOME/.agents/skills and $HOME/.claude/skills (start a new assistant session to load them)"
 [ -r /var/run/secrets/kubernetes.io/serviceaccount/token ] ||
     say "warning: $(id -un) may not read the Notebook's service account; have root run 'usermod -aG users $(id -un)' and log in again"
