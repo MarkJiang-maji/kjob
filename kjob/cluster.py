@@ -156,7 +156,11 @@ def build_snapshot(core_api: client.CoreV1Api | None = None, hide_names: bool = 
     custom_api: also list fair-queued PyTorchJobs (they have no pod while they wait)."""
     core_api = core_api or client.CoreV1Api()
     nodes = core_api.list_node().items
-    pods = core_api.list_pod_for_all_namespaces(field_selector="status.phase!=Succeeded,status.phase!=Failed").items
+    # Left out by the API server: pullimage can hold tens of thousands of stuck pods without GPUs, and loading them all
+    # exceeded the status service's memory limit (OOMKilled). Their CPU and memory requests are not counted.
+    excluded = [n.strip() for n in os.getenv("EXCLUDE_NAMESPACES", "pullimage").split(",") if n.strip()]
+    pods = core_api.list_pod_for_all_namespaces(field_selector=",".join(
+        ["status.phase!=Succeeded", "status.phase!=Failed", *(f"metadata.namespace!={n}" for n in excluded)])).items
     out_nodes = {}
     for n in nodes:
         alloc = n.status.allocatable or {}

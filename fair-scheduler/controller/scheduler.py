@@ -30,6 +30,9 @@ ANN_POSITION = "fair-scheduler/position"
 ANN_REASON = "fair-scheduler/reason"
 TERMINAL = {"Succeeded", "Failed"}
 INFLIGHT_SECONDS = 600       # a released job whose pods are not on a node yet holds capacity this long
+# Namespaces left out by the API server when listing pods. pullimage can hold tens of thousands of stuck pods without
+# GPUs; loading them all exceeded the memory limit (OOMKilled). Their CPU and memory requests are not counted.
+EXCLUDE_NAMESPACES = [n.strip() for n in os.getenv("EXCLUDE_NAMESPACES", "pullimage").split(",") if n.strip()]
 
 log = logging.getLogger("fair-scheduler")
 
@@ -267,7 +270,8 @@ class KubeCluster:
         return self.ser(self.core.list_node().items)
 
     def list_pods(self):
-        pods = self.core.list_pod_for_all_namespaces(field_selector="status.phase!=Succeeded,status.phase!=Failed")
+        pods = self.core.list_pod_for_all_namespaces(field_selector=",".join(
+            ["status.phase!=Succeeded", "status.phase!=Failed", *(f"metadata.namespace!={n}" for n in EXCLUDE_NAMESPACES)]))
         return self.ser(pods.items)
 
     def list_quotas(self):
