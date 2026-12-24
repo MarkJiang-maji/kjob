@@ -1,0 +1,11 @@
+# Warns, never stops. Adds write access: Notebook annotations and events.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gpu-reaper
+resources:
+  - ../base
+  - rbac.yaml
+configMapGenerator:
+  - name: gpu-reaper-config
+    behavior: merge
+    literals: [MODE=warn]

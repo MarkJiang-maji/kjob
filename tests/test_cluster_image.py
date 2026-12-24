@@ -1,11 +1,11 @@
-"""One image, one version: the three cluster Deployments, the Dockerfile and pyproject must agree."""
+"""One image, one version: the cluster workloads, the Dockerfile and pyproject must agree."""
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFESTS = ["deploy/cluster-status.yaml", "fair-scheduler/deploy/scheduler-deployment.yaml",
-             "fair-scheduler/deploy/webhook.yaml"]
+             "fair-scheduler/deploy/webhook.yaml", "gpu-reaper/deploy/base/resources.yaml"]
 
 
 def read(path):
@@ -41,6 +41,9 @@ class ClusterImageTests(unittest.TestCase):
         self.assertIn("COPY fair-scheduler/webhook /app/webhook", text)
         self.assertTrue((ROOT / "fair-scheduler/controller/scheduler.py").is_file())
         self.assertTrue((ROOT / "fair-scheduler/webhook/server.py").is_file())
+        self.assertIn("COPY gpu-reaper/controller /app/gpu-reaper", text)
+        self.assertTrue((ROOT / "gpu-reaper/controller/reaper.py").is_file())
+        self.assertIn('command: ["python", "/app/gpu-reaper/reaper.py"]', read(MANIFESTS[3]))
         self.assertIn('command: ["python", "/app/scheduler/scheduler.py"]', read(MANIFESTS[1]))
         self.assertIn('command: ["python", "/app/webhook/server.py"]', read(MANIFESTS[2]))
         self.assertIn('command: ["python", "-m", "kjob", "publish-status", "--interval", "30"]', read(MANIFESTS[0]))

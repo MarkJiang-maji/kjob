@@ -3,5 +3,6 @@
 !kjob
 !fair-scheduler/controller
 !fair-scheduler/webhook
+!gpu-reaper/controller
 **/__pycache__
 **/*.pyc

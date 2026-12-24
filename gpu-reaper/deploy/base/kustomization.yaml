@@ -1,0 +1,9 @@
+# Report only: read access to pods, no write access at all.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gpu-reaper
+resources:
+  - resources.yaml
+configMapGenerator:
+  - name: gpu-reaper-config
+    envs: [config.env]

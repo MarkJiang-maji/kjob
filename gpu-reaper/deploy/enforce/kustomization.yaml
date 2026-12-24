@@ -1,0 +1,10 @@
+# Really stops Notebooks. Review the report and tell the users first.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gpu-reaper
+resources:
+  - ../warn
+configMapGenerator:
+  - name: gpu-reaper-config
+    behavior: merge
+    literals: [MODE=enforce]

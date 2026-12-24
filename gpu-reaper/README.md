@@ -1,0 +1,80 @@
+# gpu-reaper
+
+回收沒有好好使用的 GPU：Notebook 佔著 GPU 卻沒在用或使用率偏低時，先警告，60 分鐘後仍未改善就停止它。
+
+「停止」等於在 Notebooks 頁面按停止，設定與 PVC 都保留，使用者可以自己再啟動。
+**會消失的是**：記憶體中的變數、**正在執行的程式（包括還在跑的訓練）**，以及沒有存在 PVC 裡的檔案。
+
+## 規則
+
+每 10 分鐘檢查一次，看過去 2 小時：
+
+| 情況 | 要求 |
+|---|---|
+| 任何時候 | GPU 不能完全沒用（`GPU_UTIL` 最高 5% 以下，且運算引擎沒有動作） |
+| 同型號 GPU 已分配 50% 以上 | 平均使用率至少 50% |
+| 同型號 GPU 全部分配完 | 平均使用率至少 80% |
+
+* V100、A5000、PRO 6000 各算一組，跨節點合計。離線節點的 GPU 不計入。
+* 使用率是這個 Notebook **所有 GPU 的平均**：申請 8 張只用 1 張，平均最多 12.5%。
+* 每張 GPU 取 `DCGM_FI_DEV_GPU_UTIL` 與 `DCGM_FI_PROF_GR_ENGINE_ACTIVE` 兩者平均值較高的那個。
+* 使用率最低的先處理。停止後空出 GPU，同組要求降低時，其餘的就不再停止。
+* 只停 Notebook。PyTorchJob（包括 kjob 的工作）等其他種類只列入報告。
+* 卡在啟動中（Pending）但已經佔住 GPU 的 Notebook 也會檢查；啟動完成後從頭計時，等待時間不算在使用者頭上。
+* 啟動完成未滿 2 小時、監控資料缺漏、同組有 GPU 從監控消失、查詢失敗時都不動作。停止前會再查一次。
+* 連續超過 30 分鐘符合要求或沒有檢查、改變 `MODE`，或要求變得比警告時更高，都會重新警告並重新計時。
+
+## 設定（`deploy/base/config.env`）
+
+| 變數 | 預設 | 說明 |
+|---|---|---|
+| `WINDOW_MINUTES` | 120 | 觀察時間，至少 30 |
+| `GRACE_MINUTES` | 60 | 警告後多久才停止。事件約 1 小時後會被叢集清掉，不建議更長 |
+| `PRESSURE_RULES` | `50:50,100:80` | `已分配%:要求使用率%`，逗號分隔；空值表示只回收完全沒用的 |
+| `GPU_GROUPS` | `V100,A5000,PRO 6000` | 型號名稱包含這段文字就算同一組；其他型號各自一組 |
+| `IDLE_UTIL_PERCENT` | 5 | `GPU_UTIL` 不超過這個值視為沒用 |
+| `MIN_COVERAGE` | 0.9 | 監控資料至少要有這個比例 |
+| `MAX_STOPS_PER_RUN` | 5 | 每次檢查最多停止幾個 |
+| `EXEMPT` | 空 | 豁免名單，例如 `m1234567,d0001/nb1`（整個 namespace 或單一 Notebook） |
+
+`MODE` 由套用的目錄決定，不要改 `config.env`：`deploy/base` 只記錄（沒有寫入權限）、`deploy/warn` 只警告、`deploy/enforce` 警告後停止。
+
+## 上線前回測
+
+不必部署，直接用 Prometheus 的歷史資料計算會停掉誰。可以用同樣的環境變數試不同設定：
+
+```bash
+PRESSURE_RULES=50:50,100:80 python3 gpu-reaper/backtest.py http://<prometheus>:<port> 7
+```
+
+## 安裝
+
+需要含 gpu-reaper 的 image（0.8.0 起）。它不包含在 `kubectl apply -k deploy` 裡，要另外安裝。每一步先看內容，再另外執行 apply。
+
+1. 只出報告：看過 `kubectl kustomize gpu-reaper/deploy/base`，再執行 `kubectl apply -k gpu-reaper/deploy/base`
+2. 看報告（只保留最近 3 次，更早的用回測查）：`kubectl -n gpu-reaper logs -l app=gpu-reaper --tail=-1 | grep would_warn`
+3. 設定 `EXEMPT`，並公告使用者。
+4. 只警告：`kubectl diff -k gpu-reaper/deploy/warn`，再執行 `kubectl apply -k gpu-reaper/deploy/warn`
+5. 正式執行：`kubectl diff -k gpu-reaper/deploy/enforce`，再執行 `kubectl apply -k gpu-reaper/deploy/enforce`
+
+停用：
+
+```bash
+kubectl -n gpu-reaper patch cronjob gpu-reaper -p '{"spec":{"suspend":true}}'
+kubectl -n gpu-reaper delete job --all        # 中止正在執行的那一次
+```
+
+恢復用同一個 patch 指令，改成 `"suspend":false`；重新 apply **不會**自動恢復。
+退回只報告：套用 `deploy/base`，再執行 `kubectl delete clusterrolebinding,clusterrole gpu-reaper-write`。
+
+## 限制
+
+* 警告是 Notebook 上的 Kubernetes 事件，不會寄信，約 1 小時後消失。停止原因留在 Notebook 的 `gpu-reaper/stopped-reason` 註記。
+* 分不出「程式寫得差」和「本來就用不滿 GPU 的工作」（例如 CPU 前處理、小模型推論）；需要的話用 `EXEMPT`。
+* 能修改自己 Notebook 註記的人可以延後回收。
+
+## 測試
+
+```bash
+python3 -m unittest discover -s gpu-reaper/tests      # 或在 repo 根目錄跑 python -m pytest -q
+```

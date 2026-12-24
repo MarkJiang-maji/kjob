@@ -63,7 +63,7 @@ kubectl -n kjob-system logs deploy/kjob-status        # 看到 "published N GPU 
 kubectl delete -f deploy/cluster-status.yaml           # 完整移除狀態服務
 ```
 
-狀態服務、fair-scheduler 和它的 webhook 都跑同一個 image `markjiang10/kjob-cluster:<版本>`，版本就是 kjob 的版本。
+狀態服務、fair-scheduler、它的 webhook 和 gpu-reaper 都跑同一個 image `markjiang10/kjob-cluster:<版本>`，版本就是 kjob 的版本。
 image 只由 GitHub Actions 從已推上 GitHub 的 commit 建置（`.github/workflows/image.yml`）；啟動時不下載任何東西。
 fair-scheduler 的說明、緊急放行與移除步驟見 `fair-scheduler/README.md`；裝了之後，只有標了
 `fair-scheduler/enabled=true` 的 namespace 才會排隊。
@@ -76,9 +76,14 @@ fair-scheduler 的說明、緊急放行與移除步驟見 `fair-scheduler/README
 * 隱私：namespace 通常是學號／員工編號，所有 Notebook 都看得到。在 Deployment 的指令加上 `--hide-names`，
   就不公開工作／Notebook 名稱，排隊原因中引號內的名稱（例如其他人的 PVC 名稱）也會遮掉。
 * 安全：收集者可以讀全叢集的 Pod spec（含環境變數），所以它只跑發行版的 image：base image 以 digest 固定，
-  依賴固定為 `kubernetes==32.0.1`，程式來自打了版本 tag 的 commit，已發行的 tag 不會被覆寫。升級就是改三個
-  Deployment 的 image tag（`tests/test_cluster_image.py` 會檢查三者與 `pyproject.toml` 的版本一致）。
+  依賴固定為 `kubernetes==32.0.1`，程式來自打了版本 tag 的 commit，已發行的 tag 不會被覆寫。升級就是改四個
+  工作負載的 image tag（`tests/test_cluster_image.py` 會檢查四者與 `pyproject.toml` 的版本一致）。
 * 管理員在主機上直接執行 `ksinfo`、`kqueue -A`（有 cluster 讀取權限的 kubeconfig）會讀即時資料，不經過這個服務。
+
+列 Pod 時預設略過 namespace `pullimage`：那裡曾堆積約 3 萬個不使用 GPU 的 Pod，全部載入會讓狀態服務和 fair-scheduler
+記憶體不足而反覆重啟。環境變數 `EXCLUDE_NAMESPACES`（逗號分隔）可以改這份名單；被略過的 Pod，其 CPU 與記憶體申請量不會計入節點用量。
+
+回收使用率偏低的 GPU Notebook 是另外安裝的元件，見 [`gpu-reaper/README.md`](../gpu-reaper/README.md)；`kubectl apply -k deploy` 不會安裝它。
 
 ## 3. GPU 型號與受限節點
 
@@ -98,7 +103,7 @@ fair-scheduler 的說明、緊急放行與移除步驟見 `fair-scheduler/README
 | 方式 | 做法 |
 |---|---|
 | GitHub（預設） | 使用者執行 README 的安裝指令，裝在自己的 `~/.local` |
-| wheel | `python3 -m pip wheel --no-deps -w dist .`，把 `dist/kjob-0.7.0-py3-none-any.whl` 給使用者，`pip install --user` 安裝 |
+| wheel | `python3 -m pip wheel --no-deps -w dist .`，把 `dist/kjob-0.8.0-py3-none-any.whl` 給使用者，`pip install --user` 安裝 |
 | 預裝在 Notebook image | `deploy/Dockerfile`：`docker build --build-arg BASE_IMAGE=<image> --build-arg NOTEBOOK_USER=<原本的 USER> -f deploy/Dockerfile dist/` |
 
 ## 5. 會建立的 Kubernetes 物件
