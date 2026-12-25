@@ -49,7 +49,7 @@ PRESSURE_RULES=50:50,100:80 python3 gpu-reaper/backtest.py http://<prometheus>:<
 
 ## 安裝
 
-需要含 gpu-reaper 的 image（0.8.0 起）。它不包含在 `kubectl apply -k deploy` 裡，要另外安裝。每一步先看內容，再另外執行 apply。
+需要 0.8.1 以上的 image（0.8.0 的 gpu-reaper 有已知問題，不要用來開 warn 或 enforce）。它不包含在 `kubectl apply -k deploy` 裡，要另外安裝。每一步先看內容，再另外執行 apply。
 
 1. 只出報告：看過 `kubectl kustomize gpu-reaper/deploy/base`，再執行 `kubectl apply -k gpu-reaper/deploy/base`
 2. 看報告（只保留最近 3 次，更早的用回測查）：`kubectl -n gpu-reaper logs -l app=gpu-reaper --tail=-1 | grep would_warn`
