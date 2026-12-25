@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "controller"))
 
@@ -157,6 +158,15 @@ class ModelTests(unittest.TestCase):
         r = app.pod_requests({"containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}, "requests": {"cpu": "2"}}}],
                               "initContainers": [{"resources": {"requests": {"cpu": "4"}}}]})
         self.assertEqual((r.gpus, r.cpu), (1.0, 4.0))
+
+
+class ListPodsTest(unittest.TestCase):
+    def test_excluded_namespaces_are_filtered_by_the_api_server(self):
+        cluster = app.KubeCluster.__new__(app.KubeCluster)
+        cluster.core, cluster.ser = mock.Mock(), lambda items: items
+        cluster.list_pods()
+        selector = cluster.core.list_pod_for_all_namespaces.call_args.kwargs["field_selector"]
+        self.assertEqual(selector, "status.phase!=Succeeded,status.phase!=Failed,metadata.namespace!=pullimage")
 
 
 if __name__ == "__main__":

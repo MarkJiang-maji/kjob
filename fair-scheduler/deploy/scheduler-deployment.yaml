@@ -13,7 +13,7 @@ spec:
       serviceAccountName: fair-scheduler
       containers:
         - name: scheduler
-          image: markjiang10/kjob-cluster:0.7.0
+          image: markjiang10/kjob-cluster:0.8.0
           command: ["python", "/app/scheduler/scheduler.py"]
           env:
             - {name: PROMETHEUS_URL, value: "http://kube-prom-stack-kube-prome-prometheus.prometheus.svc:9090"}

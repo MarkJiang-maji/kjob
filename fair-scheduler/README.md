@@ -34,7 +34,7 @@ done
 2. 第一層選 namespace：`F = 2^(-U/S)`，U 是該 namespace 佔全部用量的比例（半衰期 5 天的卡·小時，加上目前佔用的 GPU × 24 小時），每個 namespace 的 S 相同。F 越高越先。
 3. 第二層選 job：同一個 namespace 內先看 label `kjob/priority`（high／normal／low，預設 normal），再看排隊時間。
 4. GPU 種類、節點、taint、namespace quota 都放得下才放行；放不下就跳過，讓後面的先跑。
-5. 正在跑的 job 一律不動（kill 規則尚未定義）。
+5. 正在跑的 job 一律不動。佔著 GPU 卻使用率偏低的 Notebook 由另外安裝的 [gpu-reaper](../gpu-reaper/README.md) 處理，它也不會停止 job。
 
 ## 安裝與開啟
 
@@ -66,6 +66,7 @@ kubectl get events -A --field-selector reason=QueueBypassed       # 沒經過排
 | `LOOP_SECONDS` | 30 | 排程間隔 |
 | `USAGE_REFRESH_SECONDS` | 600 | 多久向 Prometheus 重新取用量 |
 | `RUNNING_WEIGHT_HOURS` | 24 | 目前每佔用 1 張 GPU，算成多少卡·小時的用量 |
+| `EXCLUDE_NAMESPACES` | `pullimage` | 列 Pod 時略過的 namespace（逗號分隔）；用在堆積大量無 GPU Pod 的 namespace，避免記憶體不足 |
 | `GPU_WEIGHTS` | `{}` | GPU 型號權重，例如 `{"NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition": 2}` |
 
 用 `--dry-run` 啟動排程器時只計算、寫 status，不放行也不寫心跳（webhook 因此不會讓任何 job 排隊）。

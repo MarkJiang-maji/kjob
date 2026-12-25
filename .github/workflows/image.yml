@@ -60,7 +60,7 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             -t "${IMAGE}:${{ steps.tag.outputs.tag }}" .
-      - name: Smoke test (all three programs start from the image, without network)
+      - name: Smoke test (all four programs start from the image, without network)
         if: steps.published.outputs.skip != 'true'
         run: |
           run() { docker run --rm --network none --read-only --tmpfs /tmp "${IMAGE}:${{ steps.tag.outputs.tag }}" "$@"; }
@@ -68,6 +68,7 @@ jobs:
           run python -m kjob publish-status --help >/dev/null
           run python -c "import sys; sys.path.insert(0, '/app/scheduler'); import scheduler, fairshare, usage"
           run python -c "import sys; sys.path.insert(0, '/app/webhook'); import server, rules, tls_reload"
+          run python -c "import sys; sys.path.insert(0, '/app/gpu-reaper'); import reaper; reaper.Config({})"
           test "$(run id -u)" = 65534
       - name: Push
         if: steps.published.outputs.skip != 'true'

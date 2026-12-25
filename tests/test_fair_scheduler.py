@@ -140,6 +140,17 @@ class ClusterQueueTest(unittest.TestCase):
         self.assertEqual(w["since"], "2026-11-12T03:00:00Z")
         self.assertEqual(w["reason"], 'fair-scheduler queue #4: quota "x" is full')
 
+    def test_excluded_namespaces_are_filtered_by_the_api_server(self):
+        from kjob import cluster
+        from test_features import fake_api
+        custom = mock.Mock(list_cluster_custom_object=mock.Mock(return_value={"items": []}))
+        for env, end in (({}, "Failed,metadata.namespace!=pullimage"),
+                         ({"EXCLUDE_NAMESPACES": "a, b"}, "Failed,metadata.namespace!=a,metadata.namespace!=b")):
+            with self.subTest(env), mock.patch.dict("os.environ", env):
+                api = fake_api()
+                cluster.build_snapshot(api, custom_api=custom)
+                self.assertTrue(api.list_pod_for_all_namespaces.call_args.kwargs["field_selector"].endswith(end))
+
     def test_names_hidden(self):
         w = next(w for w in self.snapshot([cluster_job("wait")], hide_names=True)["workloads"] if w.get("queued"))
         self.assertEqual((w["name"], w["reason"]), ("-", 'fair-scheduler queue #4: quota "-" is full'))
