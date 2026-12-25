@@ -57,13 +57,18 @@ class Fake(BaseHTTPRequestHandler):
         self.reply({"status": "success", **s.prom_extra, "data": {"result": [{"metric": m, "value": [0, str(v)]} for m, v in result]}})
 
     def do_PATCH(self):
-        s, patch = self.server, json.loads(self.rfile.read(int(self.headers["Content-Length"])))["metadata"]
+        s, (path, _, query) = self.server, self.path.partition("?")
+        patch = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["metadata"]
         if self.headers["Content-Type"] != "application/merge-patch+json":
             return self.reply({}, 415)
-        s.patches.append((self.path, patch))
-        obj = s.notebooks[self.path]
+        if path.rsplit("/", 1)[1] in s.refuse:             # admission webhooks see dry runs as well
+            return self.reply({"message": "admission webhook denied the request"}, 403)
+        obj = s.notebooks[path]
         if patch["resourceVersion"] != obj["metadata"]["resourceVersion"] or s.conflict:
             return self.reply({}, 409)
+        if query == "dryRun=All":
+            return self.reply(obj)
+        s.patches.append((path, patch))
         for k, v in patch["annotations"].items():
             if v is None:
                 obj["metadata"]["annotations"].pop(k, None)
@@ -84,6 +89,7 @@ class RunTest(unittest.TestCase):
         s.groups = {V100: (8, 24, 24)}          # model: allocated, reporting, seen in the window
         s.events, s.patches, s.prom_extra = [], [], {}
         s.prom_fail = s.event_fail = s.conflict = False
+        s.refuse = set()                        # names of Notebooks that refuse every update
         threading.Thread(target=s.serve_forever, daemon=True).start()
         self.addCleanup(s.server_close)
         self.addCleanup(s.shutdown)
@@ -202,7 +208,7 @@ class RunTest(unittest.TestCase):
                 self.assertEqual([self.run_once()["nb"], self.run_once()["nb"]], ["warned", "waiting"])
                 self.assertEqual(self.stopped(), [])
                 self.add(gpus=[gpu(avg)], warned=61)
-                self.assertEqual([self.run_once()["nb"], self.run_once()["nb"]], ["stopped", "none"])
+                self.assertEqual([self.run_once()["nb"], self.run_once()["nb"]], ["stopped", "stopping"])
                 self.assertEqual(self.stopped(), ["nb"])
                 self.assertEqual([e["reason"] for e in self.s.events], ["GPUUnderused", "GPUReclaimed"])
 
@@ -216,9 +222,13 @@ class RunTest(unittest.TestCase):
         self.assertGreater(after["checked"], before["checked"])
 
     def test_warn_mode_never_stops(self):
-        self.add(warned=999, mode="warn")
-        self.assertEqual(self.run_once("warn")["nb"], "waiting")
-        self.assertEqual(self.stopped(), [])
+        for minutes, action, notices in ((59, "waiting", 0), (61, "warned", 1)):      # tell the user again every hour
+            with self.subTest(minutes):
+                self.s.events.clear()
+                self.add(warned=minutes, mode="warn")
+                self.assertEqual(self.run_once("warn")["nb"], action)
+                self.assertEqual((len(self.s.events), self.stopped()), (notices, []))
+                self.assertEqual(self.run_once("warn")["nb"], "waiting")
 
     def test_warnings_that_do_not_count(self):
         now, old = R.iso(R.now()), "2026-01-01T00:00:00Z"
@@ -251,6 +261,22 @@ class RunTest(unittest.TestCase):
         self.add("low", gpus=[gpu(40)], warned=61)
         self.assertEqual(self.run_once(), {"worst": "stopped", "low": "stopped", "mid": "none"})
         self.assertEqual(list(self.rows), ["worst", "low", "mid"])
+
+    def test_gpus_still_held_by_a_stopped_notebook_count_as_free(self):
+        self.s.groups = {V100: (24, 24, 24)}
+        self.add("mid", gpus=[gpu(70)], warned=61)
+        self.add("worst", gpus=[gpu(20)] * 8)
+        self.s.notebooks[R.Kube.notebook_path("u1", "worst")]["metadata"]["annotations"][R.STOPPED] = "x"
+        self.assertEqual(self.run_once(), {"worst": "stopping", "mid": "none"})
+
+    def test_the_reason_names_its_stop_and_is_cleared_by_the_next_warning(self):
+        self.add(warned=61)
+        ann = self.s.notebooks[R.Kube.notebook_path("u1", "nb")]["metadata"]["annotations"]
+        self.run_once()
+        self.assertTrue(ann[R.STOPPED_BY].startswith(ann[R.STOPPED] + " "))
+        del ann[R.STOPPED]                                 # the user presses Start
+        self.assertEqual(self.run_once()["nb"], "warned")
+        self.assertNotIn(R.STOPPED_BY, ann)
 
     def test_stop_limit(self):
         for i in range(4):
@@ -352,6 +378,18 @@ class RunTest(unittest.TestCase):
         self.s.event_fail = True
         self.assertIn("403", self.run_once()["nb"])
         self.assertEqual((self.failures, self.s.patches), (1, []))
+
+    def test_a_notebook_that_refuses_updates_is_never_warned(self):
+        self.add("a")
+        self.add("b")
+        self.s.refuse = {"a"}
+        for mode in ("warn", "enforce"):
+            for expected in ("warned", "waiting"):
+                with self.subTest(mode=mode, expected=expected):
+                    r = self.run_once(mode)
+                    self.assertIn("webhook denied", r["a"])
+                    self.assertEqual((r["b"], self.failures), (expected, 1))
+        self.assertEqual({e["involvedObject"]["name"] for e in self.s.events}, {"b"})
 
     def test_a_failed_notice_after_stopping_is_not_fatal(self):
         self.add(warned=61)

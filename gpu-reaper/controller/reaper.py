@@ -17,6 +17,7 @@ import os
 import signal
 import ssl
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import namedtuple
@@ -99,8 +100,12 @@ class Kube:
             headers["Content-Type"] = "application/merge-patch+json" if method == "PATCH" else "application/json"
             body = json.dumps(body).encode()
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=60, context=self.ctx) as r:
-            return json.load(r)
+        try:
+            with urllib.request.urlopen(req, timeout=60, context=self.ctx) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:      # say why: the answer names the webhook or the missing permission
+            e.msg = f"{e.msg}: {e.read(1000).decode(errors='replace')}"
+            raise
 
     def gpu_pods(self):
         # pullimage can hold tens of thousands of pods, so the server must leave them out.
@@ -120,11 +125,13 @@ class Kube:
     def notebook_path(ns, name):
         return f"/apis/kubeflow.org/v1/namespaces/{ns}/notebooks/{name}"
 
-    def annotate_notebook(self, nb, annotations):
-        """Fails with 409 if the Notebook changed after nb was read, so nobody else's change is overwritten."""
+    def annotate_notebook(self, nb, annotations, dry_run=False):
+        """Fails with 409 if the Notebook changed after nb was read, so nobody else's change is overwritten.
+        dry_run: permissions and admission webhooks are checked, nothing is saved."""
         meta = nb["metadata"]
         self.call("PATCH", self.notebook_path(meta["namespace"], meta["name"]), {
-            "metadata": {"resourceVersion": meta["resourceVersion"], "annotations": annotations}})
+            "metadata": {"resourceVersion": meta["resourceVersion"], "annotations": annotations}},
+            params={"dryRun": "All"} if dry_run else None)
 
     def notebook_event(self, nb, reason, message):
         t, meta = iso(now()), nb["metadata"]
@@ -303,27 +310,33 @@ class Reaper:
             return "would_warn"
         nb = kube.call("GET", kube.notebook_path(ns, name))
         if STOPPED in (nb["metadata"].get("annotations") or {}):
-            return "none"
+            return "stopping"     # by the user or an earlier run; the Pod still holds its GPUs
         warning = valid_warning(cfg, nb, pod, v.limit, t)
-        due = warning and cfg.mode == "enforce" and (t - warning["warned"]).total_seconds() >= cfg.grace * 60
+        due = warning and (t - warning["warned"]).total_seconds() >= cfg.grace * 60
+        if due and cfg.mode == "warn":
+            warning = due = None  # events expire after about an hour, so tell the user again
         if due and self.stops < cfg.max_stops:
             if not self.still_flagged(pod, nb):
                 return "skipped_changed"
-            kube.annotate_notebook(nb, {STOPPED: iso(now()), STOPPED_BY: v.reason, STATE: None})
+            stop = iso(now())     # also in the reason: the reason outlives a restart and must not explain a later stop
+            kube.annotate_notebook(nb, {STOPPED: stop, STOPPED_BY: f"{stop} {v.reason}", STATE: None})
             self.stops += 1
             try:
-                kube.notebook_event(nb, "GPUReclaimed", f"{v.reason}，已自動停止以釋出 GPU。可在 Notebooks 頁面重新啟動。")
+                kube.notebook_event(nb, "GPUReclaimed", f"{v.reason}，已自動停止以釋出 GPU。可在 Notebooks 頁面重新啟動，若無法啟動請洽管理員。")
             except OSError as e:      # already stopped: a lost notice must not count as a failure to stop
                 log("event_failed", namespace=ns, name=name, error=str(e))
             return "stopped"
+        state = {"pod": pod["metadata"]["uid"], "mode": cfg.mode, "warned": iso(warning["warned"] if warning else t),
+                 "checked": iso(t), "limit": warning["limit"] if warning else v.limit}
+        record = {STATE: json.dumps(state), STOPPED_BY: None}
         if not warning:
+            # A Notebook that refuses updates can never be stopped: find out before telling the user it will be.
+            kube.annotate_notebook(nb, record, dry_run=True)
             # Notice first, record second: without a notice the grace period must not start.
             after = "會自動停止" if cfg.mode == "enforce" else "將符合自動停止的條件"
             kube.notebook_event(nb, "GPUUnderused",
                                 f"{v.reason}。若沒有改善，{cfg.grace} 分鐘後{after}；請先存檔，並提高 GPU 使用率或釋出 GPU。")
-        state = {"pod": pod["metadata"]["uid"], "mode": cfg.mode, "warned": iso(warning["warned"] if warning else t),
-                 "checked": iso(t), "limit": warning["limit"] if warning else v.limit}
-        kube.annotate_notebook(nb, {STATE: json.dumps(state)})
+        kube.annotate_notebook(nb, record)
         return "deferred" if due else "waiting" if warning else "warned"
 
     def run(self):
@@ -347,7 +360,7 @@ class Reaper:
                 row.update(kind=kind, name=name, state=v.state, reason=v.reason)
                 flagged += n if v.limit is not None else 0
                 row["action"] = self.handle(pod, kind, name, v, t)
-                if row["action"] == "stopped":
+                if row["action"] in ("stopped", "stopping"):
                     group = next(iter(usage[(meta["namespace"], meta["name"])].values()))["group"]
                     self.freed[group] = self.freed.get(group, 0) + n
             except Exception as e:  # noqa: BLE001 -- one bad pod must not stop the others from being checked
