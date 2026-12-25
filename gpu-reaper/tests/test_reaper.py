@@ -735,6 +735,33 @@ def group(used, total=24):
 
 
 class ReplayTest(unittest.TestCase):
+    def test_incomplete_monitoring_is_not_reported_as_low_demand(self):
+        def output(reporting):
+            def query_range(url, q, start, end):
+                times = range(start, end, backtest.STEP)
+                pod = {"exported_namespace": "u1", "exported_pod": "nb-0", "modelName": V100}
+                value = {R.NODE_QUERIES["up"]: ({"node": "n1"}, 4), R.NODE_QUERIES["reporting"]: ({"hostname": "n1"}, reporting)}
+                if q in value:
+                    m, v = value[q]
+                elif q.startswith("count by (modelName)"):
+                    m, v = {"modelName": V100}, 4
+                elif q.startswith("count by (exported_namespace"):
+                    m, v = pod, 4
+                else:
+                    return []
+                return [(m, {t: v for t in times})]
+
+            out = io.StringIO()
+            with mock.patch.object(backtest, "query_range", query_range), contextlib.redirect_stdout(out), \
+                    mock.patch.object(sys, "argv", ["backtest.py", "http://x", "1"]):
+                backtest.main()
+            return out.getvalue()
+
+        self.assertIn("要求 80% 的時間佔 100%", output(4))
+        self.assertNotIn("不完整", output(4))
+        self.assertIn("不完整的時間佔 100%", output(3))
+        self.assertIn("n1", output(3))
+
     def test_a_restart_or_missing_data_is_treated_like_the_controller_does(self):
         cfg, pod = R.Config({}), ("u1", "nb-0")
 

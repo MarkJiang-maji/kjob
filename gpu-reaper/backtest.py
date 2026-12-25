@@ -118,6 +118,11 @@ def main():
         print(f"  {group}: " + "、".join(
             f"要求 {k:.0f}% 的時間佔 {sum(x == k for x in limits) / len(limits):.0%}" for k in sorted(
                 {x for x in limits if x is not None})) if any(x is not None for x in limits) else f"  {group}: 從未達到門檻")
+    unsure = [gs for _, gs in snapshots.values() if any(g.blind or g.total < g.seen for g in gs.values())]
+    if unsure:
+        nodes = sorted({n for gs in unsure for g in gs.values() for n in g.blind})
+        print(f"  監控的 GPU 不完整的時間佔 {len(unsure) / len(snapshots):.0%}，這段時間不因使用率偏低而停止，也不算達到門檻"
+              + (f"：{'、'.join(nodes)}" if nodes else ""))
     print(f"{'停止時間':<12} {'原因':<4} {'GPU':<12} {'平均使用率':>5} {'要求':>4} {'釋出GPU小時':>7}  Notebook")
     for s in stops:
         print(f"{time.strftime('%m-%d %H:%M', time.localtime(s['time'])):<14} {s['state']:<5} "
