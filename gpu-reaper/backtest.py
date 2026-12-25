@@ -39,6 +39,7 @@ def query_range(url, query, start, end):
 def replay(cfg, snapshots, present):
     """snapshots: {time: (usage, groups)}; present: {time: set of pods}. Returns one dict per stop."""
     stops, state = [], {}
+    grace = math.ceil(cfg.grace * 60 / STEP) * STEP
     for t in sorted(snapshots):
         usage, groups = snapshots[t]
         for pod in present.get(t, ()):
@@ -51,10 +52,14 @@ def replay(cfg, snapshots, present):
             s = state.get(pod)
             if not s or t - s["checked"] > R.MAX_CHECK_GAP_MINUTES * 60 or (not s["stop"] and v.limit > s["limit"]):
                 s = state[pod] = {"warned": t, "limit": v.limit, "stop": None}
+            if not s["stop"] and v.limit and t - s["warned"] >= grace:
+                after = list(snapshots.get(s["warned"] + grace, ({},))[0].get(pod, {}).values())
+                if after and R.mean_usage(after, "recent") >= v.limit:
+                    s = state[pod] = {"warned": t, "limit": v.limit, "stop": None}
             s["checked"] = t
             if s["stop"]:
                 s["stop"]["freed_hours"] += len(gpus) * STEP / 3600
-            elif t - s["warned"] >= cfg.grace * 60:
+            elif t - s["warned"] >= grace:
                 s["stop"] = {"time": t, "pod": pod, "state": v.state, "gpus": len(gpus), "group": gpus[0]["group"],
                              "usage": v.usage, "limit": v.limit, "freed_hours": 0.0}
                 stops.append(s["stop"])
@@ -67,7 +72,7 @@ def main():
     end = int(time.time()) // STEP * STEP
     start = end - int(days * 86400)
     history = {}                                    # query -> {time: [(labels, value)]}
-    for q in [*R.usage_queries(cfg.window).values(), *R.group_queries(cfg.window).values()]:
+    for q in [*R.usage_queries(cfg.window, cfg.grace).values(), *R.group_queries(cfg.window).values()]:
         for labels, values in query_range(url, q, start, end):
             for t, v in values.items():
                 history.setdefault(q, {}).setdefault(t, []).append((labels, v))

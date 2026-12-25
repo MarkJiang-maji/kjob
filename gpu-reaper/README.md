@@ -1,6 +1,6 @@
 # gpu-reaper
 
-回收沒有好好使用的 GPU：Notebook 佔著 GPU 卻沒在用或使用率偏低時，先警告，60 分鐘後仍未改善就停止它。
+回收沒有好好使用的 GPU：Notebook 佔著 GPU 卻沒在用或使用率偏低時，先警告，接下來 60 分鐘仍未改善就停止它。
 
 「停止」等於在 Notebooks 頁面按停止，設定與 PVC 都保留，使用者可以自己再啟動（例外見「限制」）。
 **會消失的是**：記憶體中的變數、**正在執行的程式（包括還在跑的訓練）**，以及沒有存在 PVC 裡的檔案。
@@ -18,18 +18,21 @@
 * V100、A5000、PRO 6000 各算一組，跨節點合計。離線節點的 GPU 不計入。
 * 使用率是這個 Notebook **所有 GPU 的平均**：申請 8 張只用 1 張，平均最多 12.5%。
 * 每張 GPU 取 `DCGM_FI_DEV_GPU_UTIL` 與 `DCGM_FI_PROF_GR_ENGINE_ACTIVE` 兩者平均值較高的那個。
-* 使用率最低的先處理。停止後空出 GPU，同組要求降低時，其餘的就不再停止。
+* 使用率偏低是指過去 2 小時的平均、**最近 60 分鐘**（`GRACE_MINUTES`）的平均都低於要求。
+* 停止前會查**警告後那 60 分鐘**的平均：已達到要求的不停止，之後再偏低會重新警告；太晚才改善、這段平均仍不夠的會停止。
+* 使用率最低的先處理。停止後空出 GPU，同組要求降低時，其餘的就不再停止。正在停止或刪除中的 Pod，GPU 也算空出。
 * 只停 Notebook。PyTorchJob（包括 kjob 的工作）等其他種類只列入報告。
 * 卡在啟動中（Pending）但已經佔住 GPU 的 Notebook 也會檢查；啟動完成後從頭計時，等待時間不算在使用者頭上。
 * 啟動完成未滿 2 小時、監控資料缺漏、同組有 GPU 從監控消失、查詢失敗時都不動作。停止前會再查一次。
-* 連續超過 30 分鐘符合要求或沒有檢查、改變 `MODE`，或要求變得比警告時更高，都會重新警告並重新計時。
+* 連續超過 30 分鐘符合要求或沒有檢查、改變 `MODE`，要求變得比警告時更高，或 `GRACE_MINUTES` 比警告時縮短，都會重新警告並重新計時。
+* 檢查每 10 分鐘一次，所以實際停止是在警告後約 60 到 70 分鐘。
 
 ## 設定（`deploy/base/config.env`）
 
 | 變數 | 預設 | 說明 |
 |---|---|---|
 | `WINDOW_MINUTES` | 120 | 觀察時間，至少 30 |
-| `GRACE_MINUTES` | 60 | 警告後多久才停止。事件約 1 小時後會被叢集清掉，不建議更長 |
+| `GRACE_MINUTES` | 60 | 警告後多久才停止。事件約 1 小時後會被叢集清掉，不建議更長。也是判斷「最近」使用率的時間 |
 | `PRESSURE_RULES` | `50:50,100:80` | `已分配%:要求使用率%`，逗號分隔；空值表示只回收完全沒用的 |
 | `GPU_GROUPS` | `V100,A5000,PRO 6000` | 型號名稱包含這段文字就算同一組；其他型號各自一組 |
 | `IDLE_UTIL_PERCENT` | 5 | `GPU_UTIL` 不超過這個值視為沒用 |
@@ -56,7 +59,8 @@ PRESSURE_RULES=50:50,100:80 python3 gpu-reaper/backtest.py http://<prometheus>:<
 3. 設定 `EXEMPT`，並公告使用者：警告在 Notebook 詳細頁的 EVENTS 分頁，列表上看不到。
    叢集有 Kyverno 的 Enforce 政策時，先用 `kubectl get policyreport -A` 找出不符合政策的 Notebook，修正或通知擁有者。
 4. 只警告：`kubectl diff -k gpu-reaper/deploy/warn`，再執行 `kubectl apply -k gpu-reaper/deploy/warn`
-   只警告期間，仍不符合要求的 Notebook 每小時會再收到一次警告。
+   只警告期間，仍不符合要求的 Notebook 每 60 到 70 分鐘會再收到一次警告。
+   只出報告時沒有讀取 Notebook 的權限，看不出哪些無法停止；到這一步才會在報告中看到（見「限制」）。
 5. 正式執行：`kubectl diff -k gpu-reaper/deploy/enforce`，再執行 `kubectl apply -k gpu-reaper/deploy/enforce`
 
 停用：
@@ -73,7 +77,7 @@ kubectl -n gpu-reaper delete job --all        # 中止正在執行的那一次
 
 * 警告是 Notebook 上的 Kubernetes 事件，不會寄信，約 1 小時後消失。停止時間與原因留在 Notebook 的 `gpu-reaper/stopped-reason` 註記（詳細頁的 YAML 分頁）。
 * 在政策改為 Enforce 之前啟動、又不符合政策的 Notebook，停止後可能無法再啟動。
-* 有些 Notebook 會被叢集的 admission webhook 拒絕修改（例如規格裡直接寫了未核准的 NFS）。這種無法停止，也不會警告使用者；
+* 有些 Notebook 會被叢集的 admission webhook 拒絕修改（例如規格裡直接寫了 NFS，而 webhook 不允許 gpu-reaper 的帳號修改）。這種無法停止，也不會警告使用者；
   報告中 `action` 是 `error:` 加上拒絕原因，該次 Job 會標為失敗，需要管理員處理。
 * 分不出「程式寫得差」和「本來就用不滿 GPU 的工作」（例如 CPU 前處理、小模型推論）；需要的話用 `EXEMPT`。
 * 能修改自己 Notebook 註記的人可以延後回收。

@@ -36,6 +36,8 @@ class Fake(BaseHTTPRequestHandler):
             return self.reply({"items": list(s.pods.values())})
         if path in s.pods:                       # only the check right before a stop reads a single pod
             s.usage.update(s.usage_later)
+        if path in s.broken:
+            return self.reply({}, 500)
         obj = s.live.get(path) or s.pods.get(path) or s.notebooks.get(path)
         self.reply(obj or {}, 200 if obj else 404)
 
@@ -43,15 +45,25 @@ class Fake(BaseHTTPRequestHandler):
         s, raw = self.server, self.rfile.read(int(self.headers["Content-Length"]))
         if self.path != "/api/v1/query":
             s.events.append(json.loads(raw))
+            if s.event_garbled:
+                return self.wfile.write(b"HTTP/1.0 201 Created\r\nContent-Length: 99\r\n\r\n{")
             return self.reply({}, 403 if s.event_fail else 201)
         if s.prom_fail:
             return self.reply({}, 500)
-        q = urllib.parse.parse_qs(raw.decode())["query"][0]
+        form = urllib.parse.parse_qs(raw.decode())
+        q = form["query"][0]
+        if "exported_pod=\"" in q:              # usage in the period after the warning
+            ns, p = re.search(r'exported_namespace="(.+?)",exported_pod="(.+?)"', q).groups()
+            s.after_queries.append((q, float(form["time"][0])))
+            field = "gr_recent" if R.GR in q else "util_recent"
+            return self.reply({"status": "success", "data": {"result": [
+                {"metric": {"UUID": str(i)}, "value": [0, str(s.after.get(p, g[field]) if "util" in field else g[field])]}
+                for i, g in enumerate(s.usage[ns, p]) if s.after.get(p, 0) is not None]}})
         if q.startswith("count by (modelName)"):
             i = 2 if "last_over_time" in q else 0 if "exported_pod" in q else 1
             result = [({"modelName": m}, g[i]) for m, g in s.groups.items()]
         else:
-            field = ("gr" if R.GR in q else "util") + {"m": "_max", "a": "_avg", "c": "_samples"}[q[0]]
+            field = ("gr" if R.GR in q else "util") + ("_recent" if "[60m:30s]" in q else {"m": "_max", "a": "_avg", "c": "_samples"}[q[0]])
             result = [({"exported_namespace": ns, "exported_pod": p, "UUID": f"{p}-{i}", "modelName": g["model"]},
                        g[field]) for (ns, p), gs in s.usage.items() for i, g in enumerate(gs) if field in g]
         self.reply({"status": "success", **s.prom_extra, "data": {"result": [{"metric": m, "value": [0, str(v)]} for m, v in result]}})
@@ -62,10 +74,14 @@ class Fake(BaseHTTPRequestHandler):
         if self.headers["Content-Type"] != "application/merge-patch+json":
             return self.reply({}, 415)
         if path.rsplit("/", 1)[1] in s.refuse:             # admission webhooks see dry runs as well
-            return self.reply({"message": "admission webhook denied the request"}, 403)
+            return self.reply({"message": "admission webhook denied the request"}, s.refuse_code)
         obj = s.notebooks[path]
         if patch["resourceVersion"] != obj["metadata"]["resourceVersion"] or s.conflict:
             return self.reply({}, 409)
+        if s.lose_answer and R.STOPPED in patch["annotations"]:
+            obj["metadata"]["annotations"].update({k: v for k, v in patch["annotations"].items() if v})
+            s.broken |= {path} if s.lose_answer == "and the next" else set()
+            return self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 99\r\n\r\n{")
         if query == "dryRun=All":
             return self.reply(obj)
         s.patches.append((path, patch))
@@ -77,9 +93,9 @@ class Fake(BaseHTTPRequestHandler):
         self.reply(obj)
 
 
-def gpu(avg=0, peak=None, gr=0.0, model=V100, **kw):
+def gpu(avg=0, peak=None, gr=0.0, model=V100, recent=None, **kw):
     peak = avg if peak is None else peak
-    return dict(dict(util_avg=avg, util_max=peak, gr_avg=gr, gr_max=gr, util_samples=120, gr_samples=120, model=model), **kw)
+    return dict(dict(util_avg=avg, util_recent=avg if recent is None else recent, util_max=peak, gr_avg=gr, gr_recent=gr, gr_max=gr, util_samples=120, gr_samples=120, model=model), **kw)
 
 
 class RunTest(unittest.TestCase):
@@ -87,15 +103,17 @@ class RunTest(unittest.TestCase):
         s = self.s = HTTPServer(("127.0.0.1", 0), Fake)
         s.pods, s.notebooks, s.usage, s.usage_later, s.live = {}, {}, {}, {}, {}
         s.groups = {V100: (8, 24, 24)}          # model: allocated, reporting, seen in the window
-        s.events, s.patches, s.prom_extra = [], [], {}
-        s.prom_fail = s.event_fail = s.conflict = False
+        s.events, s.patches, s.prom_extra, s.after, s.after_queries = [], [], {}, {}, []
+        s.broken = set()                        # paths that answer 500 to every GET
+        s.prom_fail = s.event_fail = s.event_garbled = s.conflict = s.lose_answer = False
+        s.refuse_code = 403
         s.refuse = set()                        # names of Notebooks that refuse every update
         threading.Thread(target=s.serve_forever, daemon=True).start()
         self.addCleanup(s.server_close)
         self.addCleanup(s.shutdown)
 
     def add(self, name="nb", gpus=None, age=600, warned=None, checked=10, limit=80, mode="enforce", want=None,
-            owner=None, state=None, status=None):
+            grace=60, owner=None, state=None, status=None):
         """warned, checked: minutes ago."""
         def ago(m):
             return R.iso(R.now() - timedelta(minutes=m))
@@ -109,7 +127,7 @@ class RunTest(unittest.TestCase):
             "status": {"startTime": ago(age), "phase": "Running", **(status or {})}}
         if warned is not None:
             state = json.dumps({"pod": "p-" + name, "mode": mode, "warned": ago(warned), "checked": ago(checked),
-                                "limit": limit})
+                                "limit": limit, "grace": grace})
         self.s.notebooks[R.Kube.notebook_path("u1", name)] = {"metadata": {
             "name": name, "namespace": "u1", "uid": "n-" + name, "resourceVersion": "1",
             "annotations": {R.STATE: state} if state is not None else {}}}
@@ -181,6 +199,9 @@ class RunTest(unittest.TestCase):
             "gap in util": dict(gpus=[gpu(util_samples=60)]),
             "gap in engine": dict(gpus=[gpu(gr_samples=60)]),
         }
+        no_recent = gpu(5)
+        del no_recent["util_recent"]
+        cases["no data since the warning"] = dict(gpus=[no_recent])
         no_engine = gpu()
         del no_engine["gr_max"]
         cases["engine metric missing"] = dict(gpus=[no_engine])
@@ -234,7 +255,7 @@ class RunTest(unittest.TestCase):
         now, old = R.iso(R.now()), "2026-01-01T00:00:00Z"
 
         def state(**kw):
-            return dict(state=json.dumps(dict(dict(pod="p-nb", mode="enforce", warned=old, checked=now, limit=80), **kw)))
+            return dict(state=json.dumps(dict(dict(pod="p-nb", mode="enforce", warned=old, checked=now, limit=80, grace=60), **kw)))
 
         self.s.groups = {V100: (24, 24, 24), A5000: (10, 10, 10)}      # z must not free a V100
         cases = {
@@ -242,6 +263,8 @@ class RunTest(unittest.TestCase):
             "warned for idle, now working below the limit": dict(gpus=[gpu(60)], warned=61, limit=0),
             "warned for 50%, group is now full": dict(gpus=[gpu(60)], warned=61, limit=50),
             "warned in warn mode": dict(warned=61, mode="warn"),
+            "promised a longer grace period": dict(warned=61, grace=180),
+            "no grace period on record": state(grace=None),
             "not JSON": dict(state="x"), "not an object": dict(state="[]"),
             "bad time": state(warned="x"), "no time zone": state(warned="2026-01-01"),
             "in the future": dict(warned=61, checked=-600), "another pod": state(pod="old"),
@@ -268,6 +291,60 @@ class RunTest(unittest.TestCase):
         self.add("worst", gpus=[gpu(20)] * 8)
         self.s.notebooks[R.Kube.notebook_path("u1", "worst")]["metadata"]["annotations"][R.STOPPED] = "x"
         self.assertEqual(self.run_once(), {"worst": "stopping", "mid": "none"})
+
+    def test_gpus_of_every_kind_of_stopping_pod_count_as_free(self):
+        self.s.groups = {V100: (24, 24, 24)}
+        for label, avg, age, how in (("more used than mid", 75, 600, "stopped"), ("not flagged", 90, 600, "stopped"),
+                                     ("young", 0, 30, "stopped"), ("being deleted", 20, 600, "deleted"),
+                                     ("a job being deleted", 20, 600, "job"), ("running", 90, 600, None)):
+            with self.subTest(label):
+                self.add("mid", gpus=[gpu(70)], warned=61)
+                self.add("big", gpus=[gpu(avg)] * 8, age=age,
+                         owner={"controller": True, "kind": "PyTorchJob", "name": "big"} if how == "job" else None)
+                if how == "stopped":
+                    self.s.notebooks[R.Kube.notebook_path("u1", "big")]["metadata"]["annotations"][R.STOPPED] = "x"
+                elif how:
+                    self.s.pods[R.Kube.pod_path("u1", "big-0")]["metadata"]["deletionTimestamp"] = R.iso(R.now())
+                self.assertEqual((self.run_once()["mid"], self.failures), ("none" if how else "stopped", 0))
+
+    def test_whoever_improved_after_the_warning_is_not_stopped(self):
+        self.s.groups = {V100: (24, 24, 24)}
+        for recent, action in ((79, "stopped"), (80, "none")):
+            with self.subTest(recent):
+                self.add(gpus=[gpu(60, recent=recent)], warned=61)
+                self.assertEqual(self.run_once()["nb"], action)
+
+    def test_reaching_the_limit_after_the_warning_uses_the_warning_up(self):
+        self.s.groups = {V100: (24, 24, 24)}
+        for after, action in ((79, "stopped"), (80, "warned"), (None, "no_data")):
+            with self.subTest(after):
+                self.add(gpus=[gpu(60)], warned=69)          # low again by now
+                self.s.after, self.s.after_queries = {"nb-0": after}, []
+                warned = R.now() - timedelta(minutes=69)
+                self.assertEqual((self.run_once()["nb"], self.failures), (action, 0))
+                q, at = self.s.after_queries[0]
+                self.assertIn("[60m:30s]", q)
+                self.assertAlmostEqual(at, warned.timestamp() + 3600, delta=3)
+        self.s.after = {}
+        self.add(warned=69)
+        self.assertEqual(self.run_once()["nb"], "stopped")   # nothing used at all
+
+    def test_a_notebook_that_cannot_be_read_stops_nobody_else(self):
+        self.s.groups = {V100: (24, 24, 24)}
+        self.add("mid", gpus=[gpu(70)], warned=61)
+        self.add("big", gpus=[gpu(90)] * 8)
+        self.s.broken = {R.Kube.notebook_path("u1", "big")}
+        r = self.run_once()
+        self.assertEqual((r["mid"], self.failures), ("none", 1))
+        self.assertIn("500", r["big"])
+
+    def test_the_notice_says_what_is_needed(self):
+        self.s.groups = {V100: (24, 24, 24)}
+        for avg, text in ((40, "接下來 60 分鐘若平均使用率仍低於 80%，就會自動停止"), (0, "接下來 60 分鐘若仍沒有使用，就會自動停止")):
+            self.s.events.clear()
+            self.add(gpus=[gpu(avg)])
+            self.run_once()
+            self.assertIn(text, self.s.events[0]["message"])
 
     def test_the_reason_names_its_stop_and_is_cleared_by_the_next_warning(self):
         self.add(warned=61)
@@ -340,9 +417,9 @@ class RunTest(unittest.TestCase):
     def test_exit_code(self):
         url = f"http://127.0.0.1:{self.s.server_port}"
         env = {"MODE": "enforce", "PROMETHEUS_URL": url, "K8S_API_URL": url}
-        for attr, code in ((None, 0), ("conflict", 1), ("prom_fail", 1)):
-            self.add(warned=61)
-            self.s.conflict = self.s.prom_fail = False
+        for attr, code in ((None, 0), ("conflict", 0), ("event_fail", 1), ("prom_fail", 1)):
+            self.add(warned=None if attr == "event_fail" else 61)
+            self.s.conflict = self.s.prom_fail = self.s.event_fail = False
             if attr:
                 setattr(self.s, attr, True)
             with self.subTest(attr), mock.patch.dict(os.environ, env), mock.patch.object(R.signal, "signal"), \
@@ -364,8 +441,8 @@ class RunTest(unittest.TestCase):
     def test_conflict_does_not_stop(self):
         self.add(warned=61)
         self.s.conflict = True
-        self.assertIn("409", self.run_once()["nb"])
-        self.assertEqual((self.stopped(), self.failures), ([], 1))
+        self.assertEqual(self.run_once()["nb"], "skipped_changed")
+        self.assertEqual((self.stopped(), self.failures), ([], 0))
 
     def test_one_bad_pod_does_not_block_the_others(self):
         self.add("a", warned=61)
@@ -390,11 +467,28 @@ class RunTest(unittest.TestCase):
                     self.assertIn("webhook denied", r["a"])
                     self.assertEqual((r["b"], self.failures), (expected, 1))
         self.assertEqual({e["involvedObject"]["name"] for e in self.s.events}, {"b"})
+        self.s.refuse_code = 409                           # not a change by somebody else
+        self.run_once()
+        self.assertEqual(self.failures, 1)
 
     def test_a_failed_notice_after_stopping_is_not_fatal(self):
-        self.add(warned=61)
-        self.s.event_fail = True
-        self.assertEqual((self.run_once()["nb"], self.failures), ("stopped", 0))
+        for attr in ("event_fail", "event_garbled"):
+            with self.subTest(attr):
+                self.add(warned=61)
+                setattr(self.s, attr, True)
+                self.assertEqual((self.run_once()["nb"], self.failures), ("stopped", 0))
+
+    def test_a_stop_whose_answer_got_lost_still_counts(self):
+        self.s.groups = {V100: (24, 24, 24)}
+        for lose, action, failures in ((True, "stopped", 0), ("and the next", "error", 1)):
+            with self.subTest(lose):
+                self.s.lose_answer = lose
+                self.add("mid", gpus=[gpu(70)], warned=61)
+                self.add("worst", gpus=[gpu(20)] * 8, warned=61)
+                r = self.run_once()
+                self.assertEqual((r["worst"].split(":")[0], r["mid"], self.failures), (action, "none", failures))
+                self.assertEqual(self.stopped(), ["worst"])
+        self.assertEqual([e["reason"] for e in self.s.events], ["GPUReclaimed"])
 
     def test_prometheus_failure_or_no_data_aborts(self):
         self.add(warned=61)
@@ -427,8 +521,9 @@ class QueryTest(unittest.TestCase):
             series = metric + '{exported_pod!=""}'
             want.update({f"{key}_max": f"{by} (max_over_time({series}[120m]))",
                          f"{key}_avg": f"avg_over_time(({by} ({series}))[120m:30s])",
+                         f"{key}_recent": f"avg_over_time(({by} ({series}))[60m:30s])",
                          f"{key}_samples": f"count_over_time(({by} ({series}))[120m:1m])"})
-        self.assertEqual(R.usage_queries(120), want)
+        self.assertEqual(R.usage_queries(120, 60), want)
         count = "count by (modelName) (count by (modelName, UUID) (%s))"
         self.assertEqual(R.group_queries(120), {
             "used": count % 'DCGM_FI_DEV_GPU_UTIL{exported_pod!=""}', "total": count % "DCGM_FI_DEV_GPU_UTIL",
@@ -451,6 +546,33 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(replay([60] * 6 + [90] * 3 + [60] * 6), [])
         self.assertEqual(replay([0] * 6 + [60] * 6), [])          # warned for idle only
         self.assertEqual([len(replay([60] * 10, e)) for e in ("u1", "u1/nb", "u1/other")], [0, 0, 1])
+
+
+    def test_working_after_the_warning_is_enough(self):
+        cfg, pod = R.Config({}), ("u1", "nb-0")
+        # as asked for one hour, then low: warned again, and stopped only an hour after that
+        snaps, series = {}, [20] * 12 + [55] * 6 + [0] * 12
+        for i in range(12, len(series)):
+            g = gpu(sum(series[i - 12:i]) / 12, peak=99, recent=sum(series[i - 6:i]) / 6)
+            snaps[i * 600] = ({pod: {"g": dict(g, group="V100")}}, {"V100": R.Group(12, 24, 24)})
+        self.assertEqual([s["time"] / 600 - 12 for s in backtest.replay(cfg, snaps, dict.fromkeys(snaps, {pod}))], [13])
+
+        def stops(before, wait, used, after=100):
+            """Usage per 10 minutes: before the warning, for another wait steps, and after."""
+            series = [before] * (12 + wait) + [after] * 24
+            cfg, pod = R.Config({}), ("u1", "nb-0")
+            snaps = {}
+            for i in range(12, len(series)):
+                window = series[i - 12:i]
+                g = gpu(sum(window) / 12, peak=max(window), recent=sum(window[-6:]) / 6)
+                snaps[i * 600] = ({pod: {"g": dict(g, group="V100")}}, {"V100": R.Group(used, 24, 24)})
+            return len(backtest.replay(cfg, snaps, dict.fromkeys(snaps, {pod})))
+
+        for before, wait, used, after, expected in (
+                (40, 0, 24, 100, 0), (10, 1, 12, 100, 0), (0, 3, 24, 100, 0),      # improved in time
+                (40, 0, 24, 70, 1), (10, 5, 12, 100, 1), (40, 99, 24, 100, 1)):    # not enough, too late, never
+            with self.subTest(before=before, wait=wait, used=used, after=after):
+                self.assertEqual(stops(before, wait, used, after), expected)
 
 
 class DeployTest(unittest.TestCase):

@@ -2,9 +2,12 @@
 
 One run is one check; a CronJob starts it every 10 minutes. A Notebook is flagged when, over the whole window:
   idle  none of its GPUs did any work (always applies), or
-  low   the average utilization of its GPUs is below the limit for its GPU group. The limit depends on how many of
-        that group's GPUs are allocated (PRESSURE_RULES), so nothing is stopped for low use while GPUs are plentiful.
-A flagged Notebook is warned first and stopped only if it is still flagged GRACE_MINUTES later.
+  low   the average utilization of its GPUs is below the limit for its GPU group, also over the last GRACE_MINUTES
+        alone, so whoever is doing well by now is left alone.
+        The limit depends on how many of that group's GPUs are allocated (PRESSURE_RULES), so nothing is stopped
+        for low use while GPUs are plentiful.
+A flagged Notebook is warned first and stopped only if it is still flagged GRACE_MINUTES later. If it did reach the
+limit on average in the GRACE_MINUTES after the warning, that warning is used up and a new one is needed.
 Stopping sets the kubeflow-resource-stopped annotation, exactly like the Stop button: nothing is deleted.
 Missing data, a failed query or a GPU that disappeared from monitoring always means "do nothing".
 Only the standard library is used.
@@ -114,8 +117,7 @@ class Kube:
             "fieldSelector": "status.phase!=Succeeded,status.phase!=Failed,metadata.namespace!=pullimage",
             "resourceVersion": "0"})["items"]
         # A pod on a node holds its GPUs even while it is stuck starting (Pending); one without a node holds none.
-        return [p for p in items if gpu_count(p) > 0 and p["spec"].get("nodeName")
-                and not p["metadata"].get("deletionTimestamp")]
+        return [p for p in items if gpu_count(p) > 0 and p["spec"].get("nodeName")]
 
     @staticmethod
     def pod_path(ns, name):
@@ -177,15 +179,16 @@ def workload(pod):
 UTIL, GR = "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_PROF_GR_ENGINE_ACTIVE"
 
 
-def usage_queries(window):
-    """Per GPU and pod. GPU_UTIL is a momentary sample that often reads 0 during small batches; GR_ENGINE_ACTIVE
-    catches those. DCGM is scraped every 30 s: maximum and average use every sample, the count one point a minute."""
+def usage_queries(window, recent):
+    """Per GPU and pod, over the last window and recent minutes. GPU_UTIL is a momentary sample that often reads 0
+    during small batches; GR_ENGINE_ACTIVE catches those. DCGM is scraped every 30 s: maximum and average use every sample, the count one point a minute."""
     by = "max by (exported_namespace, exported_pod, UUID, modelName)"
     queries = {}
     for key, metric in (("util", UTIL), ("gr", GR)):
         series = f'{metric}{{exported_pod!=""}}'
         queries[key + "_max"] = f"{by} (max_over_time({series}[{window}m]))"
         queries[key + "_avg"] = f"avg_over_time(({by} ({series}))[{window}m:30s])"
+        queries[key + "_recent"] = f"avg_over_time(({by} ({series}))[{recent}m:30s])"
         queries[key + "_samples"] = f"count_over_time(({by} ({series}))[{window}m:1m])"
     return queries
 
@@ -197,8 +200,8 @@ def group_queries(window):
             "seen": count.format(f"last_over_time({UTIL}[{window}m])")}
 
 
-def prom_query(cfg, query):
-    data = urllib.parse.urlencode({"query": query}).encode()
+def prom_query(cfg, query, at=None):
+    data = urllib.parse.urlencode({"query": query, **({"time": at} if at else {})}).encode()
     with urllib.request.urlopen(cfg.prometheus + "/api/v1/query", data=data, timeout=120) as r:
         payload = json.load(r)
     if payload.get("status") != "success" or payload.get("warnings"):
@@ -206,10 +209,24 @@ def prom_query(cfg, query):
     return [(r["metric"], float(r["value"][1])) for r in payload["data"]["result"]]
 
 
+def usage_after(cfg, pod, warning):
+    """Average utilization % in exactly the period the warning was about, or None if monitoring has no answer."""
+    meta, gpus = pod["metadata"], {}
+    end = warning["warned"].timestamp() + warning["grace"] * 60
+    for key, metric in (("util", UTIL), ("gr", GR)):
+        series = f'{metric}{{exported_namespace="{meta["namespace"]}",exported_pod="{meta["name"]}"}}'
+        for m, value in prom_query(cfg, f'avg_over_time((max by (UUID) ({series}))[{warning["grace"]}m:30s])', end):
+            if math.isfinite(value):
+                gpus.setdefault(m["UUID"], {})[key + "_recent"] = value
+    if len(gpus) != gpu_count(pod) or any(len(g) != 2 for g in gpus.values()):
+        return None
+    return mean_usage(list(gpus.values()), "recent")
+
+
 def snapshot(cfg, query=prom_query):
     """({(namespace, pod): {GPU UUID: fields}}, {group name: Group})"""
     usage, counts = {}, {}
-    for field, q in usage_queries(cfg.window).items():
+    for field, q in usage_queries(cfg.window, cfg.grace).items():
         for m, value in query(cfg, q):
             if math.isfinite(value):
                 gpu = usage.setdefault((m["exported_namespace"], m["exported_pod"]), {}).setdefault(m["UUID"], {})
@@ -232,23 +249,23 @@ def required_util(cfg, group, freed=0):
                default=None)
 
 
-def mean_usage(gpus):
+def mean_usage(gpus, period="avg"):
     """Average utilization % over all GPUs of the pod, by whichever metric is higher for each GPU."""
-    return sum(max(g.get("util_avg", 0), g.get("gr_avg", 0) * 100) for g in gpus) / len(gpus)
+    return sum(max(g.get("util_" + period, 0), g.get("gr_" + period, 0) * 100) for g in gpus) / len(gpus)
 
 
 def judge_gpus(cfg, gpus, want, groups, freed):
     if len(gpus) != want or any(
-            not {"util_max", "gr_max", "util_avg", "gr_avg"} <= g.keys() or
+            not {f"{m}_{x}" for m in ("util", "gr") for x in ("max", "avg", "recent")} <= g.keys() or
             min(g.get("util_samples", 0), g.get("gr_samples", 0)) < cfg.window * cfg.coverage for g in gpus):
         return Verdict("unknown", f"監控資料不完整（申請 {want} 張 GPU，有資料的 {len(gpus)} 張）", None, None)
-    usage = mean_usage(gpus)
+    usage, recent = mean_usage(gpus), mean_usage(gpus, "recent")
     if all(g["util_max"] <= cfg.idle_util and g["gr_max"] <= GR_ACTIVE for g in gpus):
         return Verdict("idle", f"{want} 張 GPU 已超過 {cfg.window} 分鐘沒有使用", 0, usage)
     name = gpus[0]["group"]
     limit = required_util(cfg, groups.get(name), freed.get(name, 0))
-    text = f"{want} 張 {name} 過去 {cfg.window} 分鐘平均使用率 {usage:.0f}%"
-    if limit is not None and usage < limit:
+    text = f"{want} 張 {name} 過去 {cfg.window} 分鐘平均使用率 {usage:.0f}%（最近 {cfg.grace} 分鐘 {recent:.0f}%）"
+    if limit is not None and max(usage, recent) < limit:
         g = groups[name]
         return Verdict("low", f"{text}，低於 {limit:.0f}%（{name} 目前已分配 {g.used - freed.get(name, 0)}/{g.total} 張）",
                        limit, usage)
@@ -269,14 +286,15 @@ def judge(cfg, pod, usage, groups, freed, t):
 
 def valid_warning(cfg, nb, pod, limit, t):
     """The stored warning, or None if it does not cover this case: another pod, another MODE (the notice said
-    something else), a stricter limit than the user was told, or a break in the checks. A Notebook that is not flagged is not recorded, so its old warning lapses."""
+    something else), a stricter limit or a longer grace period than the user was told, or a break in the checks.
+    A Notebook that is not flagged is not recorded, so its old warning lapses."""
     try:
         s = json.loads(nb["metadata"]["annotations"][STATE])
         warned, checked = parse_time(s["warned"]), parse_time(s["checked"])
         gap = (t - checked).total_seconds() / 60
-        if s["pod"] == pod["metadata"]["uid"] and s["mode"] == cfg.mode and s["limit"] >= limit and warned <= checked and \
-                -1 <= gap <= MAX_CHECK_GAP_MINUTES:
-            return {"warned": warned, "limit": s["limit"]}
+        if s["pod"] == pod["metadata"]["uid"] and s["mode"] == cfg.mode and s["limit"] >= limit and \
+                s["grace"] <= cfg.grace and warned <= checked and -1 <= gap <= MAX_CHECK_GAP_MINUTES:
+            return {"warned": warned, "limit": s["limit"], "grace": s["grace"]}
     except (KeyError, TypeError, ValueError, AttributeError):
         pass
     return None
@@ -286,7 +304,56 @@ def valid_warning(cfg, nb, pod, limit, t):
 
 class Reaper:
     def __init__(self, cfg, kube):
-        self.cfg, self.kube, self.freed, self.stops = cfg, kube, {}, 0
+        self.cfg, self.kube, self.usage, self.freed, self.released, self.stops = cfg, kube, {}, {}, set(), 0
+
+    def release(self, pod):
+        """The GPUs of a pod that is stopping count as free: nobody else should be stopped for them. If monitoring
+        already dropped them they are subtracted twice for a moment, which only means that fewer are stopped."""
+        meta = pod["metadata"]
+        key = meta["namespace"], meta["name"]
+        if key not in self.released and self.usage.get(key):
+            self.released.add(key)
+            group = next(iter(self.usage[key].values()))["group"]
+            self.freed[group] = self.freed.get(group, 0) + gpu_count(pod)
+
+    def release_stopping(self, pods):
+        """Before anything is judged: pods being deleted, and Notebooks somebody stopped whose Pod is still there.
+        A Notebook that cannot be read may be one of those, so it counts as well. Returns {(namespace, pod): error}."""
+        errors = {}
+        for pod in pods:
+            meta = pod["metadata"]
+            try:
+                if meta.get("deletionTimestamp"):
+                    self.release(pod)
+                    continue
+                kind, name = workload(pod)
+                if kind == "Notebook" and self.cfg.mode != "report":        # report mode may not read Notebooks
+                    nb = self.kube.call("GET", self.kube.notebook_path(meta["namespace"], name))
+                    if STOPPED in (nb["metadata"].get("annotations") or {}):
+                        self.release(pod)
+            except Exception as e:  # noqa: BLE001 -- run() reports it
+                if getattr(e, "code", None) != 404:     # 404: the Notebook is gone, there is nothing to find out
+                    self.release(pod)
+                    errors[meta["namespace"], meta["name"]] = e
+        return errors
+
+    def stop(self, pod, nb, annotations):
+        try:
+            self.kube.annotate_notebook(nb, annotations)
+        except Exception as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code < 500:
+                raise               # refused, so not stopped
+            meta, saved = nb["metadata"], None      # the answer can get lost after the change was saved
+            try:
+                saved = self.kube.call("GET", self.kube.notebook_path(meta["namespace"], meta["name"]))
+            except Exception as again:  # noqa: BLE001
+                log("stop_unconfirmed", namespace=meta["namespace"], name=meta["name"], error=str(again))
+                self.stops += 1     # count it as stopped, so that nobody else is stopped by mistake
+                self.release(pod)
+            if not saved or (saved["metadata"].get("annotations") or {}).get(STOPPED_BY) != annotations[STOPPED_BY]:
+                raise
+        self.stops += 1
+        self.release(pod)
 
     def still_flagged(self, pod, nb):
         """Fresh look right before stopping: same pod, still flagged, and covered by the same warning."""
@@ -315,27 +382,34 @@ class Reaper:
         due = warning and (t - warning["warned"]).total_seconds() >= cfg.grace * 60
         if due and cfg.mode == "warn":
             warning = due = None  # events expire after about an hour, so tell the user again
+        if due and v.limit:       # limit 0: nothing at all was used, also not after the warning
+            after = usage_after(cfg, pod, warning)
+            if after is None:
+                return "no_data"
+            if after >= v.limit:
+                warning = due = None      # did what the notice asked for; low again since, which needs a new notice
         if due and self.stops < cfg.max_stops:
             if not self.still_flagged(pod, nb):
                 return "skipped_changed"
             stop = iso(now())     # also in the reason: the reason outlives a restart and must not explain a later stop
-            kube.annotate_notebook(nb, {STOPPED: stop, STOPPED_BY: f"{stop} {v.reason}", STATE: None})
-            self.stops += 1
+            self.stop(pod, nb, {STOPPED: stop, STOPPED_BY: f"{stop} {v.reason}", STATE: None})
             try:
                 kube.notebook_event(nb, "GPUReclaimed", f"{v.reason}，已自動停止以釋出 GPU。可在 Notebooks 頁面重新啟動，若無法啟動請洽管理員。")
-            except OSError as e:      # already stopped: a lost notice must not count as a failure to stop
+            except Exception as e:  # noqa: BLE001 -- already stopped: a lost notice must not count as a failure to stop
                 log("event_failed", namespace=ns, name=name, error=str(e))
             return "stopped"
         state = {"pod": pod["metadata"]["uid"], "mode": cfg.mode, "warned": iso(warning["warned"] if warning else t),
-                 "checked": iso(t), "limit": warning["limit"] if warning else v.limit}
+                 "checked": iso(t), "limit": warning["limit"] if warning else v.limit,
+                 "grace": warning["grace"] if warning else cfg.grace}
         record = {STATE: json.dumps(state), STOPPED_BY: None}
         if not warning:
             # A Notebook that refuses updates can never be stopped: find out before telling the user it will be.
             kube.annotate_notebook(nb, record, dry_run=True)
             # Notice first, record second: without a notice the grace period must not start.
-            after = "會自動停止" if cfg.mode == "enforce" else "將符合自動停止的條件"
+            after = "就會自動停止" if cfg.mode == "enforce" else "就符合自動停止的條件"
+            unless = f"平均使用率仍低於 {v.limit:.0f}%" if v.limit else "仍沒有使用"
             kube.notebook_event(nb, "GPUUnderused",
-                                f"{v.reason}。若沒有改善，{cfg.grace} 分鐘後{after}；請先存檔，並提高 GPU 使用率或釋出 GPU。")
+                                f"{v.reason}。接下來 {cfg.grace} 分鐘若{unless}，{after}；請先存檔，並提高 GPU 使用率或釋出 GPU。")
         kube.annotate_notebook(nb, record)
         return "deferred" if due else "waiting" if warning else "warned"
 
@@ -345,26 +419,34 @@ class Reaper:
         usage, groups = snapshot(cfg)
         if not usage:
             raise RuntimeError("Prometheus has no GPU data for any pod; doing nothing this time")
-        t = now()
+        t, self.usage = now(), usage
 
         def least_used(pod):
             gpus = usage.get((pod["metadata"]["namespace"], pod["metadata"]["name"]))
             return mean_usage(list(gpus.values())) if gpus else 100
 
-        for pod in sorted(self.kube.gpu_pods(), key=least_used):
+        pods = self.kube.gpu_pods()
+        errors = self.release_stopping(pods)
+        for pod in sorted((p for p in pods if not p["metadata"].get("deletionTimestamp")), key=least_used):
             meta, n = pod["metadata"], gpu_count(pod)
             row = {"namespace": meta["namespace"], "pod": meta["name"], "node": pod["spec"].get("nodeName"), "gpus": n}
+            key = meta["namespace"], meta["name"]
             try:
+                if key in errors:
+                    raise errors[key]
                 kind, name = workload(pod)
                 v = judge(cfg, pod, usage, groups, self.freed, t)
                 row.update(kind=kind, name=name, state=v.state, reason=v.reason)
                 flagged += n if v.limit is not None else 0
-                row["action"] = self.handle(pod, kind, name, v, t)
-                if row["action"] in ("stopped", "stopping"):
-                    group = next(iter(usage[(meta["namespace"], meta["name"])].values()))["group"]
-                    self.freed[group] = self.freed.get(group, 0) + n
+                row["action"] = "stopping" if key in self.released else self.handle(pod, kind, name, v, t)
+                if row["action"] == "stopping":
+                    self.release(pod)
             except Exception as e:  # noqa: BLE001 -- one bad pod must not stop the others from being checked
-                row["action"], failures = f"error: {type(e).__name__}: {e}", failures + 1
+                if getattr(e, "code", None) == 409 and "admission webhook" not in str(e):
+                    # somebody changed the Notebook just now: look again next time
+                    row["action"] = "skipped_changed"
+                else:
+                    row["action"], failures = f"error: {type(e).__name__}: {e}", failures + 1
             log("pod", **row)
         log("summary", mode=cfg.mode, gpus_flagged=flagged, stopped=self.stops, failures=failures, groups={
             k: {"used": g.used, "total": g.total, "required_util": required_util(cfg, g)} for k, g in groups.items()})
