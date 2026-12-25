@@ -43,7 +43,7 @@ spec:
           securityContext: {runAsUser: 65534, runAsGroup: 65534, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
           containers:
             - name: reaper
-              image: markjiang10/kjob-cluster:0.8.0
+              image: markjiang10/kjob-cluster:0.8.1
               command: ["python", "/app/gpu-reaper/reaper.py"]
               envFrom:
                 - configMapRef: {name: gpu-reaper-config}

@@ -45,7 +45,7 @@ spec:
                 labelSelector: {matchLabels: {app: fair-scheduler-webhook}}
       containers:
         - name: webhook
-          image: markjiang10/kjob-cluster:0.8.0
+          image: markjiang10/kjob-cluster:0.8.1
           command: ["python", "/app/webhook/server.py"]
           env:
             - {name: HEARTBEAT_MAX_AGE_SECONDS, value: "120"}
