@@ -46,7 +46,8 @@ def replay(cfg, snapshots, present):
     for t in sorted(snapshots):
         usage, groups = snapshots[t]
         for pod, (uid, age, want) in present.get(t, {}).items():
-            if pod[0] in cfg.exempt or "/".join(pod).removesuffix("-0") in cfg.exempt or age < cfg.window:
+            notebook = pod[1][:-2] if pod[1].endswith("-0") else pod[1]    # str.removesuffix needs Python 3.9
+            if pod[0] in cfg.exempt or f"{pod[0]}/{notebook}" in cfg.exempt or age < cfg.window:
                 continue
             v = R.judge_gpus(cfg, list(usage.get(pod, {}).values()), want, groups)
             if v.limit is None:
