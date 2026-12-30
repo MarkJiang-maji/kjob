@@ -4,8 +4,10 @@
     PRESSURE_RULES=50:50,100:80 python3 gpu-reaper/backtest.py http://<prometheus>:<port> [days]
 
 Accepts the same environment variables as the reaper. History is replayed as it happened: a stop does not lower the
-allocation for later checks, so the number of low-use stops is an upper estimate. Pods created by a StatefulSet are
-taken to be Notebooks. Time spent starting up is not known here and counts as unused.
+allocation for later checks, so the number of low-use stops is an upper estimate, and a Pod that was no longer flagged
+for a while can be stopped again. Freed hours count only the checks where the Pod was still flagged. Pods created by a StatefulSet are
+taken to be Notebooks. Time spent starting up inside a Pod is not known here and counts as unused.
+GRACE_MINUTES has to be a multiple of 10 here.
 """
 import json
 import math
@@ -37,46 +39,73 @@ def query_range(url, query, start, end):
 
 
 def replay(cfg, snapshots, present):
-    """snapshots: {time: (usage, groups)}; present: {time: set of pods}. Returns one dict per stop."""
+    """snapshots: {time: (usage, groups)}; present: {time: {pod: (uid, minutes since it started, GPUs requested)}}.
+    Returns one dict per stop."""
     stops, state = [], {}
+    grace = cfg.grace * 60
     for t in sorted(snapshots):
         usage, groups = snapshots[t]
-        for pod in present.get(t, ()):
-            if pod[0] in cfg.exempt or "/".join(pod).removesuffix("-0") in cfg.exempt:
+        for pod, (uid, age, want) in present.get(t, {}).items():
+            if pod[0] in cfg.exempt or "/".join(pod).removesuffix("-0") in cfg.exempt or age < cfg.window:
                 continue
-            gpus = list(usage.get(pod, {}).values())
-            v = R.judge_gpus(cfg, gpus, len(gpus), groups, {}) if gpus else None
-            if v is None or v.limit is None:
+            v = R.judge_gpus(cfg, list(usage.get(pod, {}).values()), want, groups)
+            if v.limit is None:
                 continue
             s = state.get(pod)
-            if not s or t - s["checked"] > R.MAX_CHECK_GAP_MINUTES * 60 or (not s["stop"] and v.limit > s["limit"]):
-                s = state[pod] = {"warned": t, "limit": v.limit, "stop": None}
+            if not s or s["uid"] != uid or t - s["checked"] > R.MAX_CHECK_GAP_MINUTES * 60 or (
+                    not s["stop"] and v.limit > s["limit"]):
+                s = state[pod] = {"uid": uid, "warned": t, "limit": v.limit, "stop": None}
+            if s["stop"]:                   # in reality it is gone by now; go on counting what that freed
+                s["stop"]["freed_hours"] += want * STEP / 3600
+            elif t - s["warned"] >= grace:
+                if s["limit"]:
+                    gpus = snapshots.get(s["warned"] + grace, ({},))[0].get(pod, {}).values()
+                    after = R.lenient_usage(cfg, list(gpus), cfg.grace) if len(gpus) == want else None
+                    if after is None:
+                        continue            # no data: neither stopped nor checked
+                    if v.limit and after >= v.limit:
+                        s = state[pod] = {"uid": uid, "warned": t, "limit": v.limit, "stop": None}
+                if t - s["warned"] >= grace:
+                    s["stop"] = {"time": t, "pod": pod, "state": v.state, "gpus": want,
+                                 "group": next(iter(usage[pod].values()))["group"],
+                                 "usage": v.usage, "limit": v.limit, "freed_hours": 0.0}
+                    stops.append(s["stop"])
             s["checked"] = t
-            if s["stop"]:
-                s["stop"]["freed_hours"] += len(gpus) * STEP / 3600
-            elif t - s["warned"] >= cfg.grace * 60:
-                s["stop"] = {"time": t, "pod": pod, "state": v.state, "gpus": len(gpus), "group": gpus[0]["group"],
-                             "usage": v.usage, "limit": v.limit, "freed_hours": 0.0}
-                stops.append(s["stop"])
     return stops
 
 
 def main():
     url, days = sys.argv[1].rstrip("/"), float(sys.argv[2]) if len(sys.argv) > 2 else 7
     cfg = R.Config({**os.environ, "MODE": "report", "PROMETHEUS_URL": url})
+    if cfg.grace * 60 % STEP:
+        sys.exit("GRACE_MINUTES must be a multiple of 10 for the replay")
     end = int(time.time()) // STEP * STEP
     start = end - int(days * 86400)
     history = {}                                    # query -> {time: [(labels, value)]}
-    for q in [*R.usage_queries(cfg.window).values(), *R.group_queries(cfg.window).values()]:
+    for q in [*R.usage_queries(cfg.window, cfg.grace).values(), *R.group_queries(cfg.window).values(),
+              *R.NODE_QUERIES.values()]:
         for labels, values in query_range(url, q, start, end):
             for t, v in values.items():
                 history.setdefault(q, {}).setdefault(t, []).append((labels, v))
+    by_uid, requests = "by (namespace, pod, uid)", 'kube_pod_container_resource_requests{resource="nvidia_com_gpu"}'
+    started, wanted = {}, {}                        # {(time, pod): (uid, start)}, {(time, uid): GPUs requested}
+    for m, values in query_range(url, f'max {by_uid} (kube_pod_start_time{{namespace!="pullimage"}}) '
+                                      f"and on (uid) {requests}", start, end):
+        for t, v in values.items():
+            old = started.get((t, (m["namespace"], m["pod"])))
+            if not old or v > old[1]:               # recreated under the same name: the newer one
+                started[t, (m["namespace"], m["pod"])] = m["uid"], v
+    for m, values in query_range(url, f"sum {by_uid} (max by (namespace, pod, uid, container) ({requests}))", start, end):
+        for t, v in values.items():
+            wanted[t, m["uid"]] = int(v)
     present, hours = {}, 0.0
     for m, values in query_range(url, "count by (exported_namespace, exported_pod) "
                                       f'(count by (exported_namespace, exported_pod, UUID) ({R.UTIL}{{exported_pod!=""}}))',
                                  start, end):
         for t, n in values.items():
-            present.setdefault(t, set()).add((m["exported_namespace"], m["exported_pod"]))
+            pod = m["exported_namespace"], m["exported_pod"]
+            uid, since = started.get((t, pod), (None, t))       # not known to Kubernetes any more: age 0
+            present.setdefault(t, {})[pod] = uid, (t - since) / 60, wanted.get((t, uid), 0)
             hours += n * STEP / 3600
     notebooks = {(m["namespace"], m["pod"]) for m, _ in query_range(
         url, 'max by (namespace, pod) (kube_pod_info{created_by_kind="StatefulSet"})', start, end)}
@@ -89,13 +118,18 @@ def main():
         print(f"  {group}: " + "、".join(
             f"要求 {k:.0f}% 的時間佔 {sum(x == k for x in limits) / len(limits):.0%}" for k in sorted(
                 {x for x in limits if x is not None})) if any(x is not None for x in limits) else f"  {group}: 從未達到門檻")
+    unsure = [gs for _, gs in snapshots.values() if any(g.blind or g.total < g.seen for g in gs.values())]
+    if unsure:
+        nodes = sorted({n for gs in unsure for g in gs.values() for n in g.blind})
+        print(f"  監控的 GPU 不完整的時間佔 {len(unsure) / len(snapshots):.0%}，這段時間不因使用率偏低而停止，也不算達到門檻"
+              + (f"：{'、'.join(nodes)}" if nodes else ""))
     print(f"{'停止時間':<12} {'原因':<4} {'GPU':<12} {'平均使用率':>5} {'要求':>4} {'釋出GPU小時':>7}  Notebook")
     for s in stops:
         print(f"{time.strftime('%m-%d %H:%M', time.localtime(s['time'])):<14} {s['state']:<5} "
-              f"{s['gpus']}x{s['group']:<10} {s['usage']:7.0f}% {s['limit']:5.0f}% {s['freed_hours']:9.1f}  {'/'.join(s['pod'])}")
+              f"{s['gpus']}x{s['group']:<10} {R.pct(s['usage']):>8} {s['limit']:5.0f}% {s['freed_hours']:9.1f}  {'/'.join(s['pod'])}")
     for state, label in (("idle", "完全沒用"), ("low", "使用率偏低")):
         rows = [s for s in stops if s["state"] == state]
-        print(f"{label}：停止 {len(rows)} 次，釋出 {math.fsum(s['freed_hours'] for s in rows):.0f} GPU 小時")
+        print(f"{label}：停止 {len(rows)} 次（{len({s['pod'] for s in rows})} 個 Notebook），釋出約 {math.fsum(s['freed_hours'] for s in rows):.0f} GPU 小時")
 
 
 if __name__ == "__main__":

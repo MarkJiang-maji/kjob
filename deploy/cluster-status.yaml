@@ -109,7 +109,7 @@ spec:
       securityContext: {runAsUser: 65534, runAsGroup: 65534, runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: publisher
-          image: markjiang10/kjob-cluster:0.8.0
+          image: markjiang10/kjob-cluster:0.8.1
           command: ["python", "-m", "kjob", "publish-status", "--interval", "30"]
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources:
