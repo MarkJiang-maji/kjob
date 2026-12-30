@@ -40,8 +40,9 @@ def pytorchjob(ns, name, gpus=1, suspended=True, queued_at="2026-11-12T00:00:00Z
 
 
 class FakeCluster:
-    def __init__(self, nodes, pods=(), jobs=(), quotas=(), state=None):
+    def __init__(self, nodes, pods=(), jobs=(), quotas=(), state=None, poddefaults=()):
         self.nodes, self.pods, self.jobs, self.quotas = list(nodes), list(pods), list(jobs), list(quotas)
+        self.poddefaults = list(poddefaults)
         self.state = dict(state or {})
         self.released, self.annotated, self.bypasses = [], [], []
 
@@ -49,6 +50,7 @@ class FakeCluster:
     def list_pods(self): return self.pods
     def list_quotas(self): return self.quotas
     def list_pytorchjobs(self): return self.jobs
+    def list_poddefaults(self): return self.poddefaults
     def read_state(self): return dict(self.state)
     def write_state(self, data): self.state.update(data)
     def release(self, obj, now_iso): self.released.append(obj["metadata"]["name"])
@@ -100,6 +102,31 @@ class CycleTests(unittest.TestCase):
         c = FakeCluster([node("n1", 1)], jobs=[old, pytorchjob("b", "next")])
         scheduler(c).run_once(NOW)
         self.assertEqual(c.released, ["next"])
+
+    def test_partly_bound_job_reserves_only_its_missing_pods(self):
+        # two pods of one GPU each, one already on the node: the other GPU is still promised to the second pod
+        dist = pytorchjob("a", "dist", suspended=False, extra_ann={app.ANN_RELEASED: app._now_iso(NOW - 30)})
+        dist["spec"]["pytorchReplicaSpecs"]["Worker"] = dist["spec"]["pytorchReplicaSpecs"]["Master"]
+        bound = pod("a", "dist-master-0", 1, "n1", job="dist")
+        c = FakeCluster([node("n1", 2)], pods=[bound], jobs=[dist, pytorchjob("b", "next")])
+        scheduler(c).run_once(NOW)
+        self.assertEqual(c.released, [])
+        # with a third GPU there is room for the missing pod and for the next job
+        c = FakeCluster([node("n1", 3)], pods=[bound], jobs=[dist, pytorchjob("b", "next")])
+        scheduler(c).run_once(NOW)
+        self.assertEqual(c.released, ["next"])
+        # all pods on a node: nothing is reserved any more
+        both = [bound, pod("a", "dist-worker-0", 1, "n1", job="dist")]
+        c = FakeCluster([node("n1", 3)], pods=both, jobs=[dist, pytorchjob("b", "next")])
+        scheduler(c).run_once(NOW)
+        self.assertEqual(c.released, ["next"])
+
+    def test_bound_pods_of_a_released_job_are_not_counted_twice(self):
+        model = app.job_model(pytorchjob("a", "j", gpus=4))
+        model.pods.append(app.pod_requests({"containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}}}]}))
+        left = app.unbound_part(model, [pod("a", "j-master-0", 4, "n1", job="j")])
+        self.assertEqual([p.gpus for p in left.pods], [1.0])
+        self.assertEqual(app.unbound_part(model, []).gpus, 5.0)
 
     def test_not_ready_node_is_skipped(self):
         c = FakeCluster([node("n1", 4, ready=False)], jobs=[pytorchjob("a", "j")])
@@ -153,11 +180,95 @@ class UsageRefreshTests(unittest.TestCase):
         self.assertEqual(s.usage, {"a": 7.0})
 
 
+TAINT = {"key": "restricted-gpu", "value": "advance", "effect": "NoSchedule"}
+TOLERATION = {"key": "restricted-gpu", "operator": "Equal", "value": "advance", "effect": "NoSchedule"}
+
+
+def poddefault(ns, selector=None, tolerations=(TOLERATION,)):
+    return {"metadata": {"namespace": ns, "name": "access"},
+            "spec": {"selector": selector or {}, "tolerations": list(tolerations)}}
+
+
+def labelled(job, labels=None, annotations=None):
+    job["spec"]["pytorchReplicaSpecs"]["Master"]["template"]["metadata"] = {"labels": labels or {},
+                                                                            "annotations": annotations or {}}
+    return job
+
+
+class PodDefaultTests(unittest.TestCase):
+    """A queued job has no pod, so the tolerations a PodDefault adds to its pods are not in its spec."""
+
+    def released(self, job, poddefaults):
+        c = FakeCluster([node("pro", 8, taints=[TAINT])], jobs=[job], poddefaults=poddefaults)
+        scheduler(c).run_once(NOW)
+        return c.released
+
+    def test_toleration_of_the_namespace_poddefault_opens_the_tainted_node(self):
+        self.assertEqual(self.released(pytorchjob("a", "j"), []), [])
+        self.assertEqual(self.released(pytorchjob("a", "j"), [poddefault("a")]), ["j"])
+
+    def test_poddefault_of_another_namespace_does_not_count(self):
+        self.assertEqual(self.released(pytorchjob("a", "j"), [poddefault("b")]), [])
+
+    def test_selector_is_matched_against_the_pod_template_labels(self):
+        by_label = poddefault("a", {"matchLabels": {"access": "pro"}})
+        self.assertEqual(self.released(pytorchjob("a", "j"), [by_label]), [])
+        self.assertEqual(self.released(labelled(pytorchjob("a", "j"), {"access": "pro"}), [by_label]), ["j"])
+        by_expr = poddefault("a", {"matchExpressions": [{"key": "access", "operator": "In", "values": ["pro"]},
+                                                        {"key": "blocked", "operator": "DoesNotExist"}]})
+        self.assertEqual(self.released(labelled(pytorchjob("a", "j"), {"access": "pro"}), [by_expr]), ["j"])
+        self.assertEqual(self.released(labelled(pytorchjob("a", "j"), {"access": "pro", "blocked": "1"}), [by_expr]), [])
+        unknown = poddefault("a", {"matchExpressions": [{"key": "access", "operator": "Gt", "values": ["1"]}]})
+        self.assertEqual(self.released(labelled(pytorchjob("a", "j"), {"access": "2"}), [unknown]), [])
+
+    def test_pod_that_opts_out_of_poddefaults_gets_nothing(self):
+        job = labelled(pytorchjob("a", "j"), annotations={app.PODDEFAULT_EXCLUDE: "true"})
+        self.assertEqual(self.released(job, [poddefault("a")]), [])
+
+    def test_poddefault_without_tolerations_is_ignored(self):
+        self.assertEqual(self.released(pytorchjob("a", "j"), [poddefault("a", tolerations=())]), [])
+        self.assertEqual(app.poddefaults_by_namespace([poddefault("a", tolerations=())]), {})
+
+    def test_wrong_toleration_does_not_open_the_node(self):
+        other = dict(TOLERATION, value="basic")
+        self.assertEqual(self.released(pytorchjob("a", "j"), [poddefault("a", tolerations=(other,))]), [])
+
+    def test_unreadable_poddefaults_are_treated_as_none_and_said_once(self):
+        cluster = app.KubeCluster.__new__(app.KubeCluster)
+        cluster.client, cluster.custom = mock.Mock(), mock.Mock()
+        cluster.client.exceptions.ApiException = type("ApiException", (Exception,), {"status": 403, "reason": "Forbidden"})
+        cluster.custom.list_cluster_custom_object.side_effect = cluster.client.exceptions.ApiException()
+        with self.assertLogs("fair-scheduler", "WARNING") as logs:
+            self.assertEqual(cluster.list_poddefaults(), [])
+            self.assertEqual(cluster.list_poddefaults(), [])
+        self.assertEqual(len(logs.output), 1)
+        cluster.custom.list_cluster_custom_object.assert_called_with("kubeflow.org", "v1alpha1", "poddefaults")
+
+    def test_other_api_errors_fail_the_cycle(self):
+        cluster = app.KubeCluster.__new__(app.KubeCluster)
+        cluster.client, cluster.custom = mock.Mock(), mock.Mock()
+        cluster.client.exceptions.ApiException = type("ApiException", (Exception,), {"status": 500, "reason": "boom"})
+        cluster.custom.list_cluster_custom_object.side_effect = cluster.client.exceptions.ApiException()
+        with self.assertRaises(cluster.client.exceptions.ApiException):
+            cluster.list_poddefaults()
+
+
 class ModelTests(unittest.TestCase):
     def test_init_container_and_limits(self):
         r = app.pod_requests({"containers": [{"resources": {"limits": {"nvidia.com/gpu": "1"}, "requests": {"cpu": "2"}}}],
                               "initContainers": [{"resources": {"requests": {"cpu": "4"}}}]})
         self.assertEqual((r.gpus, r.cpu), (1.0, 4.0))
+
+    def test_restartable_init_sidecar_runs_next_to_the_containers(self):
+        def cpu(n, **kw):
+            return dict({"resources": {"requests": {"cpu": str(n)}}}, **kw)
+        sidecar = cpu(1, restartPolicy="Always")
+        self.assertEqual(app.pod_requests({"containers": [cpu(1)], "initContainers": [sidecar]}).cpu, 2.0)
+        # an init container that runs after the sidecar started overlaps with it; one before it does not
+        self.assertEqual(app.pod_requests({"containers": [cpu(1)], "initContainers": [sidecar, cpu(4)]}).cpu, 5.0)
+        self.assertEqual(app.pod_requests({"containers": [cpu(1)], "initContainers": [cpu(4), sidecar]}).cpu, 4.0)
+        gpu = {"resources": {"limits": {"nvidia.com/gpu": "1"}}, "restartPolicy": "Always"}
+        self.assertEqual(app.pod_requests({"containers": [gpu], "initContainers": [gpu]}).gpus, 2.0)
 
 
 class ListPodsTest(unittest.TestCase):

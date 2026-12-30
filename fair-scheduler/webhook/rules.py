@@ -23,14 +23,25 @@ def _quantity(value) -> float:
         return 0.0          # GPU counts are integers; anything else is not a GPU request we understand
 
 
+def _container_gpus(c: dict) -> float:
+    res = c.get("resources") or {}
+    return max(_quantity((res.get("requests") or {}).get(GPU)), _quantity((res.get("limits") or {}).get(GPU)))
+
+
 def job_gpus(obj: dict) -> float:
+    """GPUs Kubernetes reserves for the job: per pod max(containers + restartable init sidecars, peak while the
+    init containers run). A GPU asked for by an init container alone is reserved for the pod as well."""
     total = 0.0
     for spec in ((obj.get("spec") or {}).get("pytorchReplicaSpecs") or {}).values():
         pod = ((spec or {}).get("template") or {}).get("spec") or {}
-        per_pod = 0.0
-        for c in pod.get("containers") or []:
-            res = c.get("resources") or {}
-            per_pod += max(_quantity((res.get("requests") or {}).get(GPU)), _quantity((res.get("limits") or {}).get(GPU)))
+        sidecars = peak = 0.0
+        for c in pod.get("initContainers") or []:
+            if c.get("restartPolicy") == "Always":
+                sidecars += _container_gpus(c)
+                peak = max(peak, sidecars)
+            else:
+                peak = max(peak, sidecars + _container_gpus(c))
+        per_pod = max(sum(_container_gpus(c) for c in pod.get("containers") or []) + sidecars, peak)
         total += per_pod * int(spec.get("replicas", 1) or 0)
     return total
 

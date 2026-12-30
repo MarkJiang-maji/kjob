@@ -23,6 +23,9 @@ rules:
   - apiGroups: [kubeflow.org]
     resources: [pytorchjobs]
     verbs: [get, list, patch]
+  - apiGroups: [kubeflow.org]       # tolerations a PodDefault adds to a job's pods, e.g. access to a tainted GPU node
+    resources: [poddefaults]
+    verbs: [get, list]
   - apiGroups: [""]
     resources: [events]
     verbs: [create]

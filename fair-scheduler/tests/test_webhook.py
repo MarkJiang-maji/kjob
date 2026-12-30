@@ -72,6 +72,23 @@ class MutateTests(unittest.TestCase):
     def test_gpus_count_all_replicas(self):
         self.assertEqual(rules.job_gpus(pytorchjob(gpus=2, replicas=3)), 6)
 
+    def test_gpu_of_an_init_container_counts(self):
+        gpu = {"resources": {"limits": {"nvidia.com/gpu": "1"}}}
+        job = pytorchjob(gpus=0)
+        template = job["spec"]["pytorchReplicaSpecs"]["Master"]["template"]["spec"]
+        template["initContainers"] = [gpu]
+        self.assertEqual(rules.job_gpus(job), 1)
+        ops, warning = rules.mutate(job, True, "2026-12-30T00:00:00Z")
+        self.assertTrue(rules.suspended(apply_patch(job, ops)))
+        self.assertIn("queued", warning)
+        # a restartable init sidecar keeps its GPU while the containers run; a plain init container does not
+        two = pytorchjob(gpus=1, replicas=2)
+        template = two["spec"]["pytorchReplicaSpecs"]["Master"]["template"]["spec"]
+        template["initContainers"] = [gpu]
+        self.assertEqual(rules.job_gpus(two), 2)
+        template["initContainers"] = [dict(gpu, restartPolicy="Always")]
+        self.assertEqual(rules.job_gpus(two), 4)
+
 
 class ValidateTests(unittest.TestCase):
     def queued(self):

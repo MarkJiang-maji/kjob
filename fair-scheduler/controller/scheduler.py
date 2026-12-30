@@ -30,6 +30,7 @@ ANN_POSITION = "fair-scheduler/position"
 ANN_REASON = "fair-scheduler/reason"
 TERMINAL = {"Succeeded", "Failed"}
 INFLIGHT_SECONDS = 600       # a released job whose pods are not on a node yet holds capacity this long
+PODDEFAULT_EXCLUDE = "poddefault.admission.kubeflow.org/exclude"    # pod annotation: no PodDefault is applied
 # Namespaces left out by the API server when listing pods. pullimage can hold tens of thousands of stuck pods without
 # GPUs; loading them all exceeded the memory limit (OOMKilled). Their CPU and memory requests are not counted.
 EXCLUDE_NAMESPACES = [n.strip() for n in os.getenv("EXCLUDE_NAMESPACES", "pullimage").split(",") if n.strip()]
@@ -50,8 +51,52 @@ def _parse_iso(text: str | None) -> float | None:
 
 # ---------- API objects (plain dicts) -> policy model ----------
 
-def pod_requests(pod_spec: dict) -> fs.PodRequest:
-    """Effective request of one pod: max(sum of containers, largest init container) + overhead."""
+def _selector_matches(selector: dict, labels: dict) -> bool:
+    """A Kubernetes label selector; an empty one matches every pod. An operator we do not know matches nothing."""
+    if any(labels.get(k) != v for k, v in (selector.get("matchLabels") or {}).items()):
+        return False
+    for e in selector.get("matchExpressions") or []:
+        key, op, values = e.get("key"), e.get("operator"), e.get("values") or []
+        if op == "In":
+            ok = labels.get(key) in values
+        elif op == "NotIn":
+            ok = labels.get(key) not in values
+        elif op == "Exists":
+            ok = key in labels
+        elif op == "DoesNotExist":
+            ok = key not in labels
+        else:
+            ok = False
+        if not ok:
+            return False
+    return True
+
+
+def poddefaults_by_namespace(poddefaults: list[dict]) -> dict[str, list[tuple[dict, list]]]:
+    """{namespace: [(selector, tolerations)]} of the PodDefaults that add tolerations."""
+    out: dict[str, list[tuple[dict, list]]] = {}
+    for pd in poddefaults:
+        spec = pd.get("spec") or {}
+        if spec.get("tolerations"):
+            out.setdefault((pd.get("metadata") or {}).get("namespace", ""), []).append(
+                (spec.get("selector") or {}, list(spec["tolerations"])))
+    return out
+
+
+def injected_tolerations(defaults: list[tuple[dict, list]], template_meta: dict) -> list:
+    """Tolerations the PodDefault webhook will add to a pod made from this template.
+
+    A queued job has no pod yet, so they are not in its spec: without them a job of a namespace that reaches a
+    tainted GPU node through a PodDefault would never fit that node and would wait forever."""
+    if (template_meta.get("annotations") or {}).get(PODDEFAULT_EXCLUDE) == "true":
+        return []
+    labels = template_meta.get("labels") or {}
+    return [t for selector, tolerations in defaults if _selector_matches(selector, labels) for t in tolerations]
+
+
+def pod_requests(pod_spec: dict, extra_tolerations: list | tuple = ()) -> fs.PodRequest:
+    """Effective request of one pod: max(containers + restartable init sidecars, peak while the init containers
+    run) + overhead. A sidecar (init container with restartPolicy: Always) keeps running next to what follows it."""
     def req(c):
         res = c.get("resources") or {}
         r, lim = res.get("requests") or {}, res.get("limits") or {}
@@ -59,8 +104,16 @@ def pod_requests(pod_spec: dict) -> fs.PodRequest:
         return gpu, fs.quantity(r.get("cpu") or lim.get("cpu")), fs.quantity(r.get("memory") or lim.get("memory"))
 
     main = [req(c) for c in pod_spec.get("containers") or []]
-    init = [req(c) for c in pod_spec.get("initContainers") or []]
-    total = [max(sum(x[i] for x in main), max((x[i] for x in init), default=0.0)) for i in range(3)]
+    sidecars, peak = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    for c in pod_spec.get("initContainers") or []:
+        r = req(c)
+        for i in range(3):
+            if c.get("restartPolicy") == "Always":
+                sidecars[i] += r[i]
+                peak[i] = max(peak[i], sidecars[i])
+            else:
+                peak[i] = max(peak[i], sidecars[i] + r[i])
+    total = [max(sum(x[i] for x in main) + sidecars[i], peak[i]) for i in range(3)]
     over = pod_spec.get("overhead") or {}
     affinity = (((pod_spec.get("affinity") or {}).get("nodeAffinity") or {})
                 .get("requiredDuringSchedulingIgnoredDuringExecution") or {})
@@ -69,15 +122,17 @@ def pod_requests(pod_spec: dict) -> fs.PodRequest:
                          memory=total[2] + fs.quantity(over.get("memory")),
                          node_selector=dict(pod_spec.get("nodeSelector") or {}),
                          affinity_terms=list(affinity.get("nodeSelectorTerms") or []),
-                         tolerations=list(pod_spec.get("tolerations") or []))
+                         tolerations=list(pod_spec.get("tolerations") or []) + list(extra_tolerations))
 
 
-def job_model(obj: dict) -> fs.Job:
+def job_model(obj: dict, poddefaults: dict[str, list[tuple[dict, list]]] | None = None) -> fs.Job:
     meta = obj.get("metadata") or {}
+    defaults = (poddefaults or {}).get(meta.get("namespace", ""), [])
     pods = []
     for spec in ((obj.get("spec") or {}).get("pytorchReplicaSpecs") or {}).values():
-        template = ((spec or {}).get("template") or {}).get("spec") or {}
-        pods += [pod_requests(template) for _ in range(int(spec.get("replicas", 1) or 0))]
+        template = (spec or {}).get("template") or {}
+        extra = injected_tolerations(defaults, template.get("metadata") or {})
+        pods += [pod_requests(template.get("spec") or {}, extra) for _ in range(int(spec.get("replicas", 1) or 0))]
     return fs.Job(meta.get("namespace", ""), meta.get("name", ""), pods,
                   (meta.get("labels") or {}).get(fs.PRIORITY_LABEL, fs.DEFAULT_PRIORITY),
                   (meta.get("annotations") or {}).get(ANN_QUEUED, ""))
@@ -136,12 +191,28 @@ def gpus_held(pods: list[dict]) -> dict[str, float]:
     return held
 
 
+def bound_pods(pods: list[dict], namespace: str, job_name: str) -> list[dict]:
+    return [p for p in pods
+            if (p.get("metadata") or {}).get("namespace") == namespace
+            and ((p.get("metadata") or {}).get("labels") or {}).get("training.kubeflow.org/job-name") == job_name
+            and (p.get("spec") or {}).get("nodeName")
+            and (p.get("status") or {}).get("phase") not in TERMINAL]
+
+
 def bound_pod_count(pods: list[dict], namespace: str, job_name: str) -> int:
-    return sum(1 for p in pods
-               if (p.get("metadata") or {}).get("namespace") == namespace
-               and ((p.get("metadata") or {}).get("labels") or {}).get("training.kubeflow.org/job-name") == job_name
-               and (p.get("spec") or {}).get("nodeName")
-               and (p.get("status") or {}).get("phase") not in TERMINAL)
+    return len(bound_pods(pods, namespace, job_name))
+
+
+def unbound_part(model: fs.Job, bound: list[dict]) -> fs.Job:
+    """The job without the pods that are on a node already: those are counted on their node, so only the rest
+    still needs capacity. A bound pod stands for a replica with the same number of GPUs, else for any one."""
+    left = list(model.pods)
+    for p in bound:
+        if not left:
+            break
+        gpus = pod_requests(p.get("spec") or {}).gpus
+        left.pop(next((i for i, r in enumerate(left) if r.gpus == gpus), 0))
+    return fs.Job(model.namespace, model.name, left, model.priority, model.submitted)
 
 
 # ---------- one cycle ----------
@@ -181,6 +252,7 @@ class Scheduler:
         nodes = [node_model(n, pods) for n in raw_nodes]
         self.refresh_usage(now, nodes, state)
         jobs = self.cluster.list_pytorchjobs()
+        defaults = poddefaults_by_namespace(self.cluster.list_poddefaults())
 
         queued, inflight = [], []
         for obj in jobs:
@@ -193,16 +265,16 @@ class Scheduler:
                 self.cluster.report_bypass(obj, ann[ANN_BYPASSED])
             if ANN_QUEUED not in ann or st in TERMINAL:
                 continue
-            model = job_model(obj)
+            model = job_model(obj, defaults)
             if st == "Suspended":
                 queued.append((obj, model))
             else:
                 released = _parse_iso(ann.get(ANN_RELEASED)) or 0.0
-                if now - released < INFLIGHT_SECONDS and \
-                        bound_pod_count(pods, model.namespace, model.name) < len(model.pods):
-                    inflight.append(model)
+                bound = bound_pods(pods, model.namespace, model.name)
+                if now - released < INFLIGHT_SECONDS and len(bound) < len(model.pods):
+                    inflight.append(unbound_part(model, bound))
 
-        # capacity promised to just-released jobs whose pods are not on a node yet
+        # capacity promised to the pods of just-released jobs that are not on a node yet
         for model in inflight:
             spots = fs.place(model, nodes) or []
             for pod, name in zip(sorted(model.pods, key=lambda p: -p.gpus), spots):
@@ -279,6 +351,19 @@ class KubeCluster:
 
     def list_pytorchjobs(self):
         return self.custom.list_cluster_custom_object(self.GROUP, self.VERSION, self.PLURAL)["items"]
+
+    def list_poddefaults(self):
+        """PodDefaults of every namespace. Without the CRD or the permission to read it: none, said once."""
+        try:
+            return self.custom.list_cluster_custom_object(self.GROUP, "v1alpha1", "poddefaults")["items"]
+        except self.client.exceptions.ApiException as exc:
+            if exc.status not in (403, 404):
+                raise
+            if not getattr(self, "_poddefaults_warned", False):
+                self._poddefaults_warned = True
+                log.warning("cannot read PodDefaults (%s): jobs that need a toleration from a PodDefault will "
+                            "not fit tainted nodes", exc.reason)
+            return []
 
     def _patch_job(self, obj, body):
         m = obj["metadata"]
